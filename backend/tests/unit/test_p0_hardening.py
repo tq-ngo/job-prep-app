@@ -1,5 +1,6 @@
 """Unit tests for P0 production-hardening changes (concurrency, broker isolation, Nginx config)."""
 import logging
+import ssl
 from unittest.mock import MagicMock
 
 import pytest
@@ -8,6 +9,7 @@ from app.config import Settings
 from app.tasks.celery_app import (
     BROKER_QUEUE_WARN_DEPTH,
     CELERY_QUEUES,
+    _redis_ssl_options,
     celery_app,
     check_broker_queue_depths,
 )
@@ -89,3 +91,15 @@ def test_check_broker_queue_depths_degrades_gracefully_on_error():
     fake_client.pipeline.side_effect = ConnectionError("broker unavailable")
 
     assert check_broker_queue_depths(redis_client=fake_client) == {}
+
+
+@pytest.mark.unit
+def test_redis_ssl_options_requires_cert_verification_for_rediss():
+    assert _redis_ssl_options("redis://redis-broker:6379/0") is None
+    assert _redis_ssl_options("rediss://managed-redis.example.com:6379/0") == {
+        "ssl_cert_reqs": ssl.CERT_REQUIRED
+    }
+    assert (
+        _redis_ssl_options("rediss://managed-redis.example.com:6379/0?ssl_cert_reqs=optional")
+        is None
+    )

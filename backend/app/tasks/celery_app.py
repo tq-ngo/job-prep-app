@@ -1,4 +1,5 @@
 import logging
+import ssl
 
 from celery import Celery
 from celery.schedules import crontab
@@ -9,6 +10,14 @@ logger = logging.getLogger(__name__)
 
 CELERY_QUEUES = ("default", "scraping", "ai")
 BROKER_QUEUE_WARN_DEPTH = 500
+
+
+def _redis_ssl_options(url: str) -> dict | None:
+    """Enforce certificate verification on rediss:// connections unless already specified in URL."""
+    if url.startswith("rediss://") and "ssl_cert_reqs=" not in url:
+        return {"ssl_cert_reqs": ssl.CERT_REQUIRED}
+    return None
+
 
 # Create Celery app
 # The first argument is the name of the current module (for task naming)
@@ -22,8 +31,15 @@ celery_app = Celery(
     ],
 )
 
+_extra_ssl_conf: dict = {}
+if broker_ssl := _redis_ssl_options(settings.CELERY_BROKER_URL):
+    _extra_ssl_conf["broker_use_ssl"] = broker_ssl
+if backend_ssl := _redis_ssl_options(settings.CELERY_RESULT_BACKEND):
+    _extra_ssl_conf["redis_backend_use_ssl"] = backend_ssl
+
 # Configuration
 celery_app.conf.update(
+    **_extra_ssl_conf,
     # Task routing: different task types go to different queues
     # This lets you scale scraping workers independently from AI workers
     task_routes={
