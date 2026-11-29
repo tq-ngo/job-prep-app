@@ -119,6 +119,118 @@ async def test_sse_refuses_disabled_user(client: AsyncClient, auth_headers, test
     assert res.status_code == 401
 
 
+@pytest.mark.unit
+async def test_sse_stream_hub_fans_out_with_single_reader_and_cleans_up():
+    import asyncio
+    import json
+    from app.api.v1.sse import _StreamHub
+
+    created_clients = 0
+
+    class _FakeStreamRedis:
+        def __init__(self):
+            self.calls = 0
+            self.closed = False
+
+        async def xread(self, streams, count=50, block=None):
+            self.calls += 1
+            if self.calls == 1:
+                await asyncio.sleep(0.01)
+                return [
+                    (
+                        "jobs:events",
+                        [
+                            ("1730000000001-0", {"data": json.dumps({"kind": "created", "id": "j1"})}),
+                            ("1730000000002-0", {"data": json.dumps({"kind": "enriched", "id": "j1", "skills": ["Python"]})}),
+                        ],
+                    )
+                ]
+            await asyncio.sleep(5)
+            return []
+
+        async def aclose(self, close_connection_pool=True):
+            self.closed = True
+
+    fake_reader = _FakeStreamRedis()
+
+    def _factory():
+        nonlocal created_clients
+        created_clients += 1
+        return fake_reader
+
+    hub = _StreamHub("jobs:events", redis_factory=_factory)
+    q1 = await hub.subscribe()
+    q2 = await hub.subscribe()
+
+    msg1_a = await asyncio.wait_for(q1.get(), timeout=1.0)
+    msg1_b = await asyncio.wait_for(q2.get(), timeout=1.0)
+    msg2_a = await asyncio.wait_for(q1.get(), timeout=1.0)
+    msg2_b = await asyncio.wait_for(q2.get(), timeout=1.0)
+
+    assert created_clients == 1
+    assert msg1_a == msg1_b == ("1730000000001-0", {"kind": "created", "id": "j1"})
+    assert msg2_a == msg2_b == ("1730000000002-0", {"kind": "enriched", "id": "j1", "skills": ["Python"]})
+
+    await hub.unsubscribe(q1)
+    assert hub._reader_task is not None and not hub._reader_task.done()
+    await hub.unsubscribe(q2)
+    assert hub._reader_task is None
+    assert fake_reader.closed is True
+
+
+@pytest.mark.unit
+async def test_sse_generator_replays_last_event_id_and_deduplicates_live_events(fake_redis, monkeypatch):
+    import asyncio
+    import json
+    from types import SimpleNamespace
+    from app.api.v1 import sse as sse_mod
+
+    await fake_redis.xadd("jobs:events", {"data": json.dumps({"kind": "created", "id": "old"})}, id="1730000000000-0")
+    await fake_redis.xadd("jobs:events", {"data": json.dumps({"kind": "created", "id": "missed"})}, id="1730000000001-0")
+
+    class _HubReader:
+        async def xread(self, streams, count=50, block=None):
+            await asyncio.sleep(0.01)
+            return [
+                (
+                    "jobs:events",
+                    [
+                        ("1730000000001-0", {"data": json.dumps({"kind": "created", "id": "missed"})}),
+                        ("1730000000002-0", {"data": json.dumps({"kind": "enriched", "id": "live", "skills": ["Go"]})}),
+                    ],
+                )
+            ]
+
+        async def aclose(self, close_connection_pool=True):
+            pass
+
+    test_hub = sse_mod._StreamHub("jobs:events", redis_factory=_HubReader)
+    monkeypatch.setattr(sse_mod, "_jobs_hub", test_hub)
+
+    disconnects = 0
+
+    class _Req:
+        async def is_disconnected(self):
+            nonlocal disconnects
+            disconnects += 1
+            return disconnects > 3
+
+    req = _Req()
+    gen = sse_mod.job_event_generator(req, {"go"}, "raw-tok", "1730000000000-0", "u@example.com", "sid-1")
+    frames = []
+    async for chunk in gen:
+        frames.append(chunk)
+        if len(frames) >= 2:
+            break
+    await gen.aclose()
+
+    assert frames[0] == "retry: 3000\n\n"
+    # "missed" was kind=created so filtered by skills; "live" (Go) arrived once without replay dup.
+    assert "id: 1730000000002-0" in frames[1]
+    assert '"id": "live"' in frames[1]
+    assert test_hub._reader_task is None
+
+
 # ── CSRF on state-changing scrape routes ────────────────────────────────
 
 @pytest.mark.integration

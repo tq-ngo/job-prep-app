@@ -71,6 +71,7 @@ async def lifespan(app: FastAPI):
     yield
 
     logger.info("Shutting down...")
+    await sse.close_sse_hubs()
     await close_redis_pool()
     await engine.dispose()
     logger.info("Shutdown complete")

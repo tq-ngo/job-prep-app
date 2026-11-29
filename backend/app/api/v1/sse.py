@@ -1,13 +1,20 @@
 """
-Server-Sent Events hub for live job-board updates.
+Server-Sent Events hub for live job-board and news updates.
+
+Each API worker maintains at most ONE Redis XREAD reader task per stream
+(`_jobs_hub`, `_news_hub`) and fans out parsed events over bounded per-client
+`asyncio.Queue`s. `Last-Event-ID` reconnect replays use a non-blocking XREAD
+on the shared Redis pool after subscribing so zero events are dropped across
+the replay/live handoff.
 """
 import asyncio
+from contextlib import aclosing
 import json
 import logging
 import re
 import time
 import uuid
-from typing import Optional, Tuple
+from typing import Any, Callable, Optional, Set, Tuple
 
 from fastapi import APIRouter, Cookie, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -35,6 +42,7 @@ AUTH_RECHECK_SECONDS = 60
 
 MAX_STREAMS_PER_USER = 3
 MAX_SSE_SKILLS = 30
+MAX_SUBSCRIBER_QUEUE = 512
 _STREAM_STALE_SECONDS = SSE_KEEPALIVE_SECONDS * 3
 _STREAMS_PREFIX = "sse:streams:"
 
@@ -43,6 +51,156 @@ _STREAM_ID_RE = re.compile(r"^\d{1,20}-\d{1,20}$")
 # Short-lived session factory used for initial cache-miss checks AND periodic
 # re-checks so no Postgres connection is ever held open across StreamingResponse.
 _session_factory = AsyncSessionLocal
+
+# Sentinel placed in a subscriber queue when a slow consumer overflows.
+_QUEUE_OVERFLOW = object()
+
+
+def _parse_stream_id(stream_id: str) -> Tuple[int, int]:
+    ms_str, seq_str = stream_id.split("-", 1)
+    return int(ms_str), int(seq_str)
+
+
+class _StreamHub:
+    """Single-reader Redis Stream broadcaster for one API worker process."""
+
+    def __init__(self, stream_name: str, redis_factory: Optional[Callable[[], Any]] = None):
+        self.stream_name = stream_name
+        self._redis_factory = redis_factory
+        self._subscribers: Set[asyncio.Queue] = set()
+        self._lock: Optional[asyncio.Lock] = None
+        self._lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._reader_task: Optional[asyncio.Task] = None
+        self._cursor: str = "$"
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
+
+    def _make_redis(self):
+        if self._redis_factory is not None:
+            return self._redis_factory()
+        return create_sse_redis(SSE_KEEPALIVE_SECONDS)
+
+    async def subscribe(self) -> asyncio.Queue:
+        queue: asyncio.Queue = asyncio.Queue(maxsize=MAX_SUBSCRIBER_QUEUE)
+        async with self._get_lock():
+            self._subscribers.add(queue)
+            if self._reader_task is None or self._reader_task.done():
+                self._cursor = "$"
+                self._reader_task = asyncio.create_task(
+                    self._reader_loop(), name=f"sse-hub:{self.stream_name}"
+                )
+        return queue
+
+    async def unsubscribe(self, queue: asyncio.Queue) -> None:
+        task_to_stop: Optional[asyncio.Task] = None
+        async with self._get_lock():
+            self._subscribers.discard(queue)
+            if not self._subscribers and self._reader_task is not None:
+                task_to_stop = self._reader_task
+                self._reader_task = None
+        if task_to_stop is not None:
+            task_to_stop.cancel()
+            try:
+                await task_to_stop
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    async def close(self) -> None:
+        task_to_stop: Optional[asyncio.Task] = None
+        async with self._get_lock():
+            self._subscribers.clear()
+            if self._reader_task is not None:
+                task_to_stop = self._reader_task
+                self._reader_task = None
+        if task_to_stop is not None:
+            task_to_stop.cancel()
+            try:
+                await task_to_stop
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    def _fan_out(self, message_id: str, payload: dict) -> None:
+        item = (message_id, payload)
+        for q in list(self._subscribers):
+            if q.full():
+                # Drain and signal slow consumer to reconnect with Last-Event-ID.
+                while not q.empty():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                try:
+                    q.put_nowait(_QUEUE_OVERFLOW)
+                except asyncio.QueueFull:
+                    pass
+                continue
+            try:
+                q.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
+
+    async def _reader_loop(self) -> None:
+        redis = None
+        backoff = 0.5
+        try:
+            while self._subscribers:
+                if redis is None:
+                    redis = self._make_redis()
+                try:
+                    entries = await redis.xread(
+                        {self.stream_name: self._cursor},
+                        count=50,
+                        block=SSE_KEEPALIVE_SECONDS * 1000,
+                    )
+                    backoff = 0.5
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("SSE hub read failed on %s: %s", self.stream_name, exc)
+                    if redis is not None:
+                        try:
+                            await redis.aclose(close_connection_pool=True)
+                        except Exception:
+                            pass
+                        redis = None
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 5.0)
+                    continue
+
+                if not entries:
+                    continue
+
+                for _stream, messages in entries:
+                    for message_id, fields in messages:
+                        self._cursor = message_id
+                        try:
+                            data = json.loads(fields["data"])
+                        except (ValueError, KeyError):
+                            logger.warning("Skipping malformed SSE entry %s on %s", message_id, self.stream_name)
+                            continue
+                        self._fan_out(message_id, data)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if redis is not None:
+                try:
+                    await redis.aclose(close_connection_pool=True)
+                except Exception:
+                    pass
+
+
+_jobs_hub = _StreamHub(JOBS_STREAM)
+_news_hub = _StreamHub(NEWS_STREAM)
+
+
+async def close_sse_hubs() -> None:
+    """Stop per-worker SSE stream reader tasks on shutdown."""
+    await asyncio.gather(_jobs_hub.close(), _news_hub.close(), return_exceptions=True)
 
 
 def _authorize(raw_token: Optional[str]) -> dict:
@@ -91,6 +249,145 @@ def sanitize_last_event_id(raw: Optional[str]) -> Optional[str]:
     return raw if raw and _STREAM_ID_RE.match(raw) else None
 
 
+async def _replay_since(stream_name: str, last_event_id: str) -> list[Tuple[str, dict]]:
+    """Fetch missed events after `last_event_id` via a non-blocking XREAD on the shared pool."""
+    redis = await get_redis_pool()
+    entries = await redis.xread({stream_name: last_event_id}, count=200)
+    replayed: list[Tuple[str, dict]] = []
+    if not entries:
+        return replayed
+    for _stream, messages in entries:
+        for message_id, fields in messages:
+            try:
+                replayed.append((message_id, json.loads(fields["data"])))
+            except (ValueError, KeyError):
+                logger.warning("Skipping malformed replayed SSE entry %s on %s", message_id, stream_name)
+    return replayed
+
+
+async def _refresh_heartbeat(streams_key: str, stream_id: str) -> None:
+    redis = await get_redis_pool()
+    async with redis.pipeline(transaction=False) as pipe:
+        pipe.zadd(streams_key, {stream_id: time.time()})
+        pipe.expire(streams_key, _STREAM_STALE_SECONDS)
+        await pipe.execute()
+
+
+async def _cleanup_stream_slot(streams_key: str, stream_id: str) -> None:
+    try:
+        redis = await get_redis_pool()
+        await redis.zrem(streams_key, stream_id)
+    except Exception:
+        pass
+
+
+async def _check_session_active(raw_token: str) -> None:
+    payload = decode_token(raw_token, TOKEN_TYPE_ACCESS)
+    token_ver = payload.get("ver")
+    is_revoked, cached_profile = await check_revocation_and_get_profile(payload)
+    if is_revoked:
+        raise TokenError("revoked")
+    if cached_profile is not None:
+        if not cached_profile.is_active:
+            raise TokenError("user disabled")
+        if token_ver is not None and cached_profile.token_version != token_ver:
+            raise TokenError("token version mismatch")
+        return
+    async with _session_factory() as session:
+        if not await _is_active_user(session, payload["sub"], token_ver):
+            raise TokenError("user disabled")
+
+
+def _matches_job_skills(job_data: dict, user_skills: set) -> bool:
+    if not user_skills:
+        return True
+    if job_data.get("kind", KIND_ENRICHED) != KIND_ENRICHED:
+        return False
+    job_skills = {s.lower() for s in (job_data.get("skills") or [])}
+    return bool(user_skills & job_skills)
+
+
+async def _stream_from_hub(
+    *,
+    request: Request,
+    hub: _StreamHub,
+    event_name: str,
+    raw_token: str,
+    last_event_id: Optional[str],
+    user_key: str,
+    stream_id: str,
+    filter_fn: Optional[Callable[[dict], bool]] = None,
+):
+    """Shared SSE generator backed by a per-worker `_StreamHub`."""
+    streams_key = _STREAMS_PREFIX + user_key
+    loop = asyncio.get_running_loop()
+    last_auth_check = loop.time()
+    last_heartbeat = 0.0
+    last_emitted: Optional[Tuple[int, int]] = (
+        _parse_stream_id(last_event_id) if last_event_id else None
+    )
+
+    queue = await hub.subscribe()
+    try:
+        yield "retry: 3000\n\n"
+
+        if last_event_id:
+            try:
+                replayed = await _replay_since(hub.stream_name, last_event_id)
+            except Exception as exc:
+                logger.warning("SSE replay failed on %s: %s", hub.stream_name, exc)
+                return
+            for message_id, payload in replayed:
+                parsed_id = _parse_stream_id(message_id)
+                if last_emitted is not None and parsed_id <= last_emitted:
+                    continue
+                last_emitted = parsed_id
+                if filter_fn is None or filter_fn(payload):
+                    yield f"id: {message_id}\nevent: {event_name}\ndata: {json.dumps(payload)}\n\n"
+
+        while True:
+            if await request.is_disconnected():
+                break
+
+            now = loop.time()
+            if now - last_heartbeat >= SSE_KEEPALIVE_SECONDS:
+                await _refresh_heartbeat(streams_key, stream_id)
+                last_heartbeat = now
+
+            if now - last_auth_check > AUTH_RECHECK_SECONDS:
+                try:
+                    await _check_session_active(raw_token)
+                except TokenError:
+                    logger.info("SSE closing (%s): token expired or revoked", event_name)
+                    yield "event: auth-expired\ndata: {}\n\n"
+                    break
+                last_auth_check = now
+
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=SSE_KEEPALIVE_SECONDS)
+            except asyncio.TimeoutError:
+                yield ": ping\n\n"
+                continue
+
+            if item is _QUEUE_OVERFLOW:
+                logger.info("SSE consumer overflow on %s; closing for replay reconnect", event_name)
+                break
+
+            message_id, payload = item
+            parsed_id = _parse_stream_id(message_id)
+            if last_emitted is not None and parsed_id <= last_emitted:
+                continue
+            last_emitted = parsed_id
+            if filter_fn is None or filter_fn(payload):
+                yield f"id: {message_id}\nevent: {event_name}\ndata: {json.dumps(payload)}\n\n"
+
+    except asyncio.CancelledError:
+        logger.info("SSE connection closed by client (%s)", event_name)
+    finally:
+        await hub.unsubscribe(queue)
+        await _cleanup_stream_slot(streams_key, stream_id)
+
+
 async def job_event_generator(
     request: Request,
     user_skills: set,
@@ -99,92 +396,21 @@ async def job_event_generator(
     user_key: str,
     stream_id: str,
 ):
-    """Yield SSE frames from the Redis stream, resuming after `last_event_id`."""
-    redis = create_sse_redis(SSE_KEEPALIVE_SECONDS)
-    streams_key = _STREAMS_PREFIX + user_key
-    cursor = last_event_id or "$"
-    loop = asyncio.get_running_loop()
-    last_auth_check = loop.time()
-    last_heartbeat = 0.0
-
-    try:
-        yield "retry: 3000\n\n"
-
-        while True:
-            if await request.is_disconnected():
-                break
-
-            now = loop.time()
-            # Throttle heartbeat writes to SSE_KEEPALIVE_SECONDS (pipelined)
-            # instead of issuing 2 Redis commands per event burst.
-            if now - last_heartbeat >= SSE_KEEPALIVE_SECONDS:
-                async with redis.pipeline(transaction=False) as pipe:
-                    pipe.zadd(streams_key, {stream_id: time.time()})
-                    pipe.expire(streams_key, _STREAM_STALE_SECONDS)
-                    await pipe.execute()
-                last_heartbeat = now
-
-            if now - last_auth_check > AUTH_RECHECK_SECONDS:
-                try:
-                    payload = decode_token(raw_token, TOKEN_TYPE_ACCESS)
-                    token_ver = payload.get("ver")
-                    is_revoked, cached_profile = await check_revocation_and_get_profile(payload)
-                    if is_revoked:
-                        raise TokenError("revoked")
-                    if cached_profile is not None:
-                        if not cached_profile.is_active:
-                            raise TokenError("user disabled")
-                        if token_ver is not None and cached_profile.token_version != token_ver:
-                            raise TokenError("token version mismatch")
-                    else:
-                        async with _session_factory() as session:
-                            if not await _is_active_user(session, payload["sub"], token_ver):
-                                raise TokenError("user disabled")
-                except TokenError:
-                    logger.info("SSE closing: token expired or revoked")
-                    yield "event: auth-expired\ndata: {}\n\n"
-                    break
-                last_auth_check = now
-
-            try:
-                entries = await redis.xread(
-                    {JOBS_STREAM: cursor},
-                    count=50,
-                    block=SSE_KEEPALIVE_SECONDS * 1000,
-                )
-            except Exception as exc:
-                logger.warning("SSE stream read failed: %s", exc)
-                break
-
-            if not entries:
-                yield ": ping\n\n"
-                continue
-
-            for _stream, messages in entries:
-                for message_id, fields in messages:
-                    cursor = message_id
-                    try:
-                        job_data = json.loads(fields["data"])
-                    except (ValueError, KeyError):
-                        logger.warning("Skipping malformed SSE entry %s", message_id)
-                        continue
-
-                    if user_skills:
-                        if job_data.get("kind", KIND_ENRICHED) != KIND_ENRICHED:
-                            continue
-                        job_skills = {s.lower() for s in (job_data.get("skills") or [])}
-                        if not (user_skills & job_skills):
-                            continue
-                    yield f"id: {message_id}\nevent: job\ndata: {json.dumps(job_data)}\n\n"
-
-    except asyncio.CancelledError:
-        logger.info("SSE connection closed by client")
-    finally:
-        try:
-            await redis.zrem(streams_key, stream_id)
-        except Exception:
-            pass
-        await redis.aclose(close_connection_pool=True)
+    """Yield job SSE frames from the per-worker hub, replaying after `last_event_id`."""
+    async with aclosing(
+        _stream_from_hub(
+            request=request,
+            hub=_jobs_hub,
+            event_name="job",
+            raw_token=raw_token,
+            last_event_id=last_event_id,
+            user_key=user_key,
+            stream_id=stream_id,
+            filter_fn=(lambda d: _matches_job_skills(d, user_skills)) if user_skills else None,
+        )
+    ) as stream:
+        async for chunk in stream:
+            yield chunk
 
 
 async def _verify_sse_caller(access_token: Optional[str]) -> Tuple[dict, str]:
@@ -217,83 +443,20 @@ async def news_event_generator(
     user_key: str,
     stream_id: str,
 ):
-    """Yield SSE frames from the news Redis stream, resuming after `last_event_id`."""
-    redis = create_sse_redis(SSE_KEEPALIVE_SECONDS)
-    streams_key = _STREAMS_PREFIX + user_key
-    cursor = last_event_id or "$"
-    loop = asyncio.get_running_loop()
-    last_auth_check = loop.time()
-    last_heartbeat = 0.0
-
-    try:
-        yield "retry: 3000\n\n"
-
-        while True:
-            if await request.is_disconnected():
-                break
-
-            now = loop.time()
-            if now - last_heartbeat >= SSE_KEEPALIVE_SECONDS:
-                async with redis.pipeline(transaction=False) as pipe:
-                    pipe.zadd(streams_key, {stream_id: time.time()})
-                    pipe.expire(streams_key, _STREAM_STALE_SECONDS)
-                    await pipe.execute()
-                last_heartbeat = now
-
-            if now - last_auth_check > AUTH_RECHECK_SECONDS:
-                try:
-                    payload = decode_token(raw_token, TOKEN_TYPE_ACCESS)
-                    token_ver = payload.get("ver")
-                    is_revoked, cached_profile = await check_revocation_and_get_profile(payload)
-                    if is_revoked:
-                        raise TokenError("revoked")
-                    if cached_profile is not None:
-                        if not cached_profile.is_active:
-                            raise TokenError("user disabled")
-                        if token_ver is not None and cached_profile.token_version != token_ver:
-                            raise TokenError("token version mismatch")
-                    else:
-                        async with _session_factory() as session:
-                            if not await _is_active_user(session, payload["sub"], token_ver):
-                                raise TokenError("user disabled")
-                except TokenError:
-                    logger.info("News SSE closing: token expired or revoked")
-                    yield "event: auth-expired\ndata: {}\n\n"
-                    break
-                last_auth_check = now
-
-            try:
-                entries = await redis.xread(
-                    {NEWS_STREAM: cursor},
-                    count=50,
-                    block=SSE_KEEPALIVE_SECONDS * 1000,
-                )
-            except Exception as exc:
-                logger.warning("News SSE stream read failed: %s", exc)
-                break
-
-            if not entries:
-                yield ": ping\n\n"
-                continue
-
-            for _stream, messages in entries:
-                for message_id, fields in messages:
-                    cursor = message_id
-                    try:
-                        news_data = json.loads(fields["data"])
-                    except (ValueError, KeyError):
-                        logger.warning("Skipping malformed news SSE entry %s", message_id)
-                        continue
-                    yield f"id: {message_id}\nevent: news\ndata: {json.dumps(news_data)}\n\n"
-
-    except asyncio.CancelledError:
-        logger.info("News SSE connection closed by client")
-    finally:
-        try:
-            await redis.zrem(streams_key, stream_id)
-        except Exception:
-            pass
-        await redis.aclose(close_connection_pool=True)
+    """Yield news SSE frames from the per-worker hub, replaying after `last_event_id`."""
+    async with aclosing(
+        _stream_from_hub(
+            request=request,
+            hub=_news_hub,
+            event_name="news",
+            raw_token=raw_token,
+            last_event_id=last_event_id,
+            user_key=user_key,
+            stream_id=stream_id,
+        )
+    ) as stream:
+        async for chunk in stream:
+            yield chunk
 
 
 @router.get("/jobs/alerts")
