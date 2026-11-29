@@ -1,6 +1,8 @@
 """Unit tests for P0 production-hardening changes (concurrency, broker isolation, Nginx config)."""
 import logging
 import ssl
+import subprocess
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -103,3 +105,39 @@ def test_redis_ssl_options_requires_cert_verification_for_rediss():
         _redis_ssl_options("rediss://managed-redis.example.com:6379/0?ssl_cert_reqs=optional")
         is None
     )
+
+
+@pytest.mark.unit
+def test_nginx_tls_realip_and_compose_hardening_assets():
+    repo_root = Path(__file__).resolve().parents[3]
+    if not (repo_root / "infra").is_dir():
+        pytest.skip("Repository root infra/ directory not present")
+
+    dockerfile = repo_root / "infra/nginx/Dockerfile"
+    entrypoint = repo_root / "infra/nginx/docker-entrypoint.d/25-tls-and-realip.sh"
+    tls_tmpl = repo_root / "infra/nginx/tls.conf.template"
+    realip_tmpl = repo_root / "infra/nginx/templates/00-real-ip.conf.template"
+    app_conf = repo_root / "infra/nginx/snippets/app.conf"
+    compose = repo_root / "docker-compose.yml"
+
+    for path in (dockerfile, entrypoint, tls_tmpl, realip_tmpl, app_conf, compose):
+        assert path.is_file(), f"Missing expected hardening file: {path}"
+
+    sh_check = subprocess.run(["sh", "-n", str(entrypoint)], capture_output=True, text=True)
+    assert sh_check.returncode == 0, sh_check.stderr
+
+    app_text = app_conf.read_text()
+    assert "$forwarded_proto" in app_text
+    assert "location = /readyz" in app_text
+
+    tls_text = tls_tmpl.read_text()
+    assert "TLSv1.2 TLSv1.3" in tls_text
+    assert "Strict-Transport-Security" in tls_text
+    assert "ssl_reject_handshake on;" in tls_text
+
+    compose_text = compose.read_text()
+    assert "NGINX_TLS_ENABLED: ${NGINX_TLS_ENABLED:-auto}" in compose_text
+    assert "TRUSTED_PROXY_CIDRS:" in compose_text
+    assert '"443:443"' in compose_text
+    assert "WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}" in compose_text
+    assert "redis-broker:" in compose_text
