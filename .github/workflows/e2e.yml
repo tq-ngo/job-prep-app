@@ -76,7 +76,7 @@ jobs:
           uvicorn app.main:app --host 127.0.0.1 --port 8000 &
           # Wait for backend to be ready
           for i in {1..30}; do
-            if curl -s http://127.0.0.1:8000/api/v1/health >/dev/null 2>&1 || curl -s http://127.0.0.1:8000/health >/dev/null 2>&1; then
+            if curl -fsS http://127.0.0.1:8000/readyz >/dev/null 2>&1; then
               echo "Backend is up!"
               break
             fi

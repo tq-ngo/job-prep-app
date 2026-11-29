@@ -30,6 +30,14 @@ services:
   migrate:
     depends_on: !reset []
 
+  bootstrap:
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
+      DB_PGBOUNCER_ENABLED: ${DB_PGBOUNCER_ENABLED:-false}
+    depends_on: !reset
+      migrate:
+        condition: service_completed_successfully
+
   backend:
     environment:
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}

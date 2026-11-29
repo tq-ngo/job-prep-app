@@ -13,9 +13,29 @@ if ! printf '%s' "$REAL_IP_HEADER" | grep -Eq '^[A-Za-z0-9-]+$'; then
     exit 1
 fi
 
+RESOLVER_RAW="${NGINX_RESOLVER:-127.0.0.11}"
+if [ "$RESOLVER_RAW" = "auto" ]; then
+    AUTO_NS=$(awk '/^nameserver[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/{print $2; exit}' /etc/resolv.conf 2>/dev/null || true)
+    RESOLVER_RAW="${AUTO_NS:-127.0.0.11}"
+fi
+RESOLVER_SERVERS=""
+for ns in $(printf '%s' "$RESOLVER_RAW" | tr ',' ' '); do
+    if ! printf '%s' "$ns" | grep -Eq '^[0-9A-Za-z.:-]+$'; then
+        echo "ERROR: Invalid entry in NGINX_RESOLVER: $ns" >&2
+        exit 1
+    fi
+    RESOLVER_SERVERS="${RESOLVER_SERVERS:+$RESOLVER_SERVERS }$ns"
+done
+if [ -z "$RESOLVER_SERVERS" ]; then
+    RESOLVER_SERVERS="127.0.0.11"
+fi
+
 CIDRS=$(printf '%s' "${TRUSTED_PROXY_CIDRS:-}" | tr ',' ' ')
 
 {
+    printf 'resolver %s valid=10s ipv6=off;\n' "$RESOLVER_SERVERS"
+    printf 'resolver_timeout 5s;\n\n'
+
     if [ -n "$(printf '%s' "$CIDRS" | tr -d '[:space:]')" ]; then
         for cidr in $CIDRS; do
             if ! printf '%s' "$cidr" | grep -Eq '^[0-9A-Fa-f.:/]+$'; then

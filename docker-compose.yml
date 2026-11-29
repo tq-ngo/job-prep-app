@@ -198,6 +198,38 @@ services:
         condition: service_healthy
     command: ["alembic", "upgrade", "head"]
 
+  bootstrap:
+    <<: [*backend-build, *hardening]
+    restart: "no"
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 64
+    networks: [data]
+    environment:
+      SERVICE_ROLE: worker
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
+      DB_PGBOUNCER_ENABLED: "false"
+      REDIS_URL: ${REDIS_URL:?set REDIS_URL in .env}
+      REDIS_CACHE_URL: ${REDIS_CACHE_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-cache:6379/0}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-broker:6379/0}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-broker:6379/1}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redis-broker:
+        condition: service_healthy
+    command: ["python", "-m", "app.tasks.bootstrap"]
+
   backend:
     <<: [*backend-build, *hardening]
     restart: unless-stopped
@@ -239,6 +271,12 @@ services:
       GEMINI_RATE_LIMIT: ${GEMINI_RATE_LIMIT:-2/m}
       # Trust X-Forwarded-* only from nginx (fixed address on edge network).
       FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-172.30.0.10}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      METRICS_ENABLED: ${METRICS_ENABLED:-true}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.1}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -283,6 +321,10 @@ services:
       GEMINI_RATE_LIMIT: ${GEMINI_RATE_LIMIT:-2/m}
       GEMINI_REQUESTS_PER_MINUTE: ${GEMINI_REQUESTS_PER_MINUTE:-4}
       GEMINI_SEARCH_RESERVED_RPM: ${GEMINI_SEARCH_RESERVED_RPM:-1}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.1}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -331,6 +373,10 @@ services:
       GEMINI_RATE_LIMIT: ${GEMINI_RATE_LIMIT:-2/m}
       GEMINI_REQUESTS_PER_MINUTE: ${GEMINI_REQUESTS_PER_MINUTE:-4}
       GEMINI_SEARCH_RESERVED_RPM: ${GEMINI_SEARCH_RESERVED_RPM:-1}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.1}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -375,6 +421,8 @@ services:
       GEMINI_RATE_LIMIT: ${GEMINI_RATE_LIMIT:-2/m}
       GEMINI_REQUESTS_PER_MINUTE: ${GEMINI_REQUESTS_PER_MINUTE:-4}
       GEMINI_SEARCH_RESERVED_RPM: ${GEMINI_SEARCH_RESERVED_RPM:-1}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - celerybeat_data:/var/lib/celery
     depends_on:
@@ -455,6 +503,7 @@ services:
       SERVER_NAME: ${SERVER_NAME:-localhost 127.0.0.1}
       NGINX_ENVSUBST_FILTER: "^SERVER_NAME$$"
       NGINX_TLS_ENABLED: ${NGINX_TLS_ENABLED:-auto}
+      NGINX_RESOLVER: ${NGINX_RESOLVER:-127.0.0.11}
       TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
       REAL_IP_HEADER: ${REAL_IP_HEADER:-X-Forwarded-For}
     volumes:

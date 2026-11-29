@@ -42,11 +42,13 @@ async def lifespan(app: FastAPI):
     await verify_model()
 
     logger.info("Startup complete")
+    app.state.draining = False
     flush_task = asyncio.create_task(metrics_flush_loop(), name="metrics-flush-loop")
 
     try:
         yield
     finally:
+        app.state.draining = True
         logger.info("Shutting down...")
         flush_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -69,6 +71,7 @@ def create_app() -> FastAPI:
     )
 
     app.state.limiter = limiter
+    app.state.draining = False
     app.add_exception_handler(RateLimitExceeded, _json_rate_limit_handler)
     app.add_middleware(SlowAPIMiddleware)
 
@@ -105,8 +108,10 @@ def create_app() -> FastAPI:
         return {"status": "ok"}
 
     @app.get("/readyz")
-    async def readiness_check(session: AsyncSession = Depends(get_session)):
-        """Readiness probe verifying Postgres and Redis connectivity."""
+    async def readiness_check(request: Request, session: AsyncSession = Depends(get_session)):
+        """Readiness probe verifying non-draining state, Postgres, and Redis connectivity."""
+        if getattr(request.app.state, "draining", False):
+            return JSONResponse(status_code=503, content={"status": "draining"})
         try:
             await session.execute(text("SELECT 1"))
             redis = await core_redis.get_redis_pool()

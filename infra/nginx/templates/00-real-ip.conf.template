@@ -1,5 +1,9 @@
-# Default X-Forwarded-Proto mapping when running without TRUSTED_PROXY_CIDRS
-# (overwritten at startup by /docker-entrypoint.d/25-tls-and-realip.sh).
+# Default DNS resolver and X-Forwarded-Proto mapping when running without
+# TRUSTED_PROXY_CIDRS (overwritten at startup by
+# /docker-entrypoint.d/25-tls-and-realip.sh).
+resolver 127.0.0.11 valid=10s ipv6=off;
+resolver_timeout 5s;
+
 map $scheme $forwarded_proto {
     default $scheme;
 }
