@@ -40,17 +40,42 @@ jobs:
           docker compose config --quiet
           docker compose -f docker-compose.yml config --quiet
           docker compose -f docker-compose.yml -f docker-compose.ha.yml config --quiet
-      - name: Validate nginx config
+      - name: Validate nginx config (HTTP and TLS modes)
         # Upstream hosts only need to resolve; nginx -t doesn't connect.
-        run: >
-          docker run --rm
-          --tmpfs /etc/nginx/conf.d:size=4m
-          --add-host backend:127.0.0.1 --add-host frontend:127.0.0.1
-          -e SERVER_NAME=localhost -e 'NGINX_ENVSUBST_FILTER=^SERVER_NAME$'
-          -v "$PWD/infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro"
-          -v "$PWD/infra/nginx/templates:/etc/nginx/templates:ro"
-          -v "$PWD/infra/nginx/snippets:/etc/nginx/snippets:ro"
-          nginx:alpine /docker-entrypoint.sh nginx -t
+        run: |
+          docker run --rm \
+            --tmpfs /etc/nginx/conf.d:size=4m \
+            --add-host backend:127.0.0.1 --add-host frontend:127.0.0.1 \
+            -e SERVER_NAME=localhost -e 'NGINX_ENVSUBST_FILTER=^SERVER_NAME$' \
+            -e NGINX_TLS_ENABLED=false \
+            -e TRUSTED_PROXY_CIDRS=10.0.0.0/8,172.16.0.0/12 \
+            -v "$PWD/infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro" \
+            -v "$PWD/infra/nginx/templates:/etc/nginx/templates:ro" \
+            -v "$PWD/infra/nginx/snippets:/etc/nginx/snippets:ro" \
+            -v "$PWD/infra/nginx/tls.conf.template:/etc/nginx/tls.conf.template:ro" \
+            -v "$PWD/infra/nginx/docker-entrypoint.d/25-tls-and-realip.sh:/docker-entrypoint.d/25-tls-and-realip.sh:ro" \
+            nginx:alpine /docker-entrypoint.sh nginx -t
+
+          CERT_TMP="$(mktemp -d)"
+          trap 'rm -rf "$CERT_TMP"' EXIT
+          openssl req -x509 -nodes -newkey rsa:2048 -days 1 \
+            -keyout "$CERT_TMP/privkey.pem" -out "$CERT_TMP/fullchain.pem" \
+            -subj "/CN=localhost"
+          chmod 644 "$CERT_TMP/fullchain.pem" "$CERT_TMP/privkey.pem"
+
+          docker run --rm \
+            --tmpfs /etc/nginx/conf.d:size=4m \
+            --add-host backend:127.0.0.1 --add-host frontend:127.0.0.1 \
+            -e SERVER_NAME=localhost -e 'NGINX_ENVSUBST_FILTER=^SERVER_NAME$' \
+            -e NGINX_TLS_ENABLED=true \
+            -e TRUSTED_PROXY_CIDRS=10.0.0.0/8 \
+            -v "$PWD/infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro" \
+            -v "$PWD/infra/nginx/templates:/etc/nginx/templates:ro" \
+            -v "$PWD/infra/nginx/snippets:/etc/nginx/snippets:ro" \
+            -v "$PWD/infra/nginx/tls.conf.template:/etc/nginx/tls.conf.template:ro" \
+            -v "$PWD/infra/nginx/docker-entrypoint.d/25-tls-and-realip.sh:/docker-entrypoint.d/25-tls-and-realip.sh:ro" \
+            -v "$CERT_TMP:/etc/nginx/certs:ro" \
+            nginx:alpine /docker-entrypoint.sh nginx -t
       - name: Build production backend and frontend images
         run: docker compose -f docker-compose.yml build backend frontend
       - name: Scan repository files with Trivy

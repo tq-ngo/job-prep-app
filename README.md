@@ -13,9 +13,11 @@ A full-stack platform that helps software engineers find internships. It crawls 
 ## Architecture
 
 ```text
-browser ──► nginx :80 ──┬──► Next.js frontend (SSR, route guard)
-                        └──► FastAPI /api ──► PostgreSQL 16 (pgvector, pg_trgm)
-                                          └──► Redis 7 (cache, dedup, sessions, event stream)
+browser ──► nginx :80/:443 ──┬──► Next.js frontend (SSR, route guard)
+                             └──► FastAPI /api (multi-worker uvicorn)
+                                    ├──► PostgreSQL 16 (pgvector, pg_trgm)
+                                    ├──► Redis 7 (auth/SSE/locks + LRU cache)
+                                    └──► Redis 7 broker (Celery queues/results)
                         Celery worker + beat ──► GitHub / LinkedIn / news sites, Gemini
 ```
 
@@ -35,7 +37,7 @@ Requires Docker with Compose v2.
 cp .env.example .env
 ```
 
-Edit `.env` and replace every `CHANGE_ME` value. The Redis password must also appear in the three `redis://:<password>@…` URLs, and the Postgres password in `DATABASE_URL`. Generate `SECRET_KEY` with:
+Edit `.env` and replace every `CHANGE_ME` value. The Redis password must also appear in every `redis://:<password>@…` URL (`REDIS_URL`, `REDIS_CACHE_URL`, `CELERY_BROKER_URL`, `CELERY_RESULT_BACKEND`), and the Postgres password in `DATABASE_URL`. Generate `SECRET_KEY` with:
 
 ```bash
 python3 -c "import secrets; print(secrets.token_urlsafe(48))"
@@ -65,11 +67,19 @@ AI features stay off until `GEMINI_API_KEY` is set. Google sign-in stays off unt
 docker compose -f docker-compose.yml up --build -d
 ```
 
-For production also set `APP_ENV=production`, `COOKIE_SECURE=true`, your domain in `SERVER_NAME`, `CORS_ORIGINS` and `FRONTEND_URL`, and terminate TLS in front of nginx. `infra/nginx/tls.conf.example` is a starting point.
+For production also set `APP_ENV=production`, `COOKIE_SECURE=true`, your domain in `SERVER_NAME`, `CORS_ORIGINS`, `SITE_URL`, and `FRONTEND_URL`, and mount TLS certificates at `infra/nginx/certs/{fullchain.pem,privkey.pem}` (production compose enables TLS 1.2/1.3 + HSTS by default; for local HTTPS testing run `./infra/nginx/gen-dev-cert.sh`). If terminating TLS at an upstream ALB/CDN instead, set `NGINX_TLS_ENABLED=false` and configure `TRUSTED_PROXY_CIDRS` so `nginx` rate limits on real client IPs.
+
+For multi-node HA with external managed Postgres (with PITR) and managed HA Redis:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.ha.yml up --build -d
+```
+
+For single-node Postgres backups and verified restores, see `./infra/postgres/backup.sh` and `./infra/postgres/restore.sh`.
 
 ## Local development without Docker for the apps
 
-Start only the data services from compose (`docker compose up -d postgres redis`), then:
+Start only the data services from compose (`docker compose up -d postgres redis redis-cache redis-broker`), then:
 
 ```bash
 # API
@@ -88,7 +98,7 @@ npm ci
 npm run dev
 ```
 
-The backend reads a `.env` from its working directory (`backend/`), not the repository root. Copy the root `.env` to `backend/.env` and point `DATABASE_URL` and the three Redis URLs at `localhost` instead of the compose service names (`postgres`, `redis`).
+The backend reads a `.env` from its working directory (`backend/`), not the repository root. Copy the root `.env` to `backend/.env` and point `DATABASE_URL` and the Redis URLs at `127.0.0.1` (`redis` on `6379`, `redis-broker` on `6380`, `redis-cache` on `6381`) instead of the compose service names (`postgres`, `redis`, `redis-broker`, `redis-cache`).
 
 ## Testing
 
