@@ -1,9 +1,29 @@
 import logging
 import ssl
+import threading
 
 from celery import Celery
+from celery.exceptions import Retry
 from celery.schedules import crontab
+from celery.signals import (
+    before_task_publish,
+    setup_logging,
+    task_failure,
+    task_postrun,
+    task_prerun,
+    task_retry,
+    task_success,
+)
 from app.config import settings
+from app.core.logging_config import (
+    configure_logging,
+    init_sentry,
+    request_id_var,
+    sanitize_request_id,
+    task_id_var,
+    task_name_var,
+)
+from app.core.metrics import flush_metrics_sync, record_celery_task_event
 from app.tasks.runtime import DEFAULT_TASK_TIMEOUT, HARD_LIMIT_GRACE
 
 logger = logging.getLogger(__name__)
@@ -186,3 +206,83 @@ def check_broker_queue_depths(
                 client.close()
             except Exception:
                 pass
+
+
+_ctx_tokens_local = threading.local()
+
+
+@setup_logging.connect
+def _setup_celery_logging(**kwargs):
+    configure_logging()
+    init_sentry()
+
+
+@before_task_publish.connect
+def _inject_request_id_header(headers=None, **kwargs):
+    """Propagate active X-Request-ID from API/parent task into Celery message headers."""
+    if headers is None:
+        return
+    req_id = request_id_var.get()
+    if req_id and "x_request_id" not in headers:
+        headers["x_request_id"] = req_id
+
+
+@task_prerun.connect
+def _on_task_prerun(task_id=None, task=None, **kwargs):
+    stack = getattr(_ctx_tokens_local, "stack", None)
+    if stack is None:
+        stack = []
+        _ctx_tokens_local.stack = stack
+
+    req = getattr(task, "request", None) if task else None
+    raw_req_id = None
+    if req is not None:
+        req_headers = getattr(req, "headers", None)
+        if isinstance(req_headers, dict):
+            raw_req_id = req_headers.get("x_request_id")
+        if not raw_req_id:
+            raw_req_id = getattr(req, "x_request_id", None)
+
+    clean_req_id = sanitize_request_id(raw_req_id)
+    t_name = getattr(task, "name", None) or "unknown"
+    stack.append(
+        (
+            request_id_var.set(clean_req_id),
+            task_id_var.set(task_id),
+            task_name_var.set(t_name),
+        )
+    )
+    record_celery_task_event(t_name, "started")
+
+
+@task_success.connect
+def _on_task_success(sender=None, **kwargs):
+    t_name = getattr(sender, "name", None) or "unknown"
+    record_celery_task_event(t_name, "succeeded")
+
+
+@task_retry.connect
+def _on_task_retry(sender=None, **kwargs):
+    t_name = getattr(sender, "name", None) or "unknown"
+    record_celery_task_event(t_name, "retried")
+
+
+@task_failure.connect
+def _on_task_failure(sender=None, task_id=None, exception=None, args=None, kwargs=None, **extra):
+    if isinstance(exception, Retry):
+        return
+    t_name = getattr(sender, "name", None) or "unknown"
+    record_celery_task_event(t_name, "failed")
+
+
+@task_postrun.connect
+def _on_task_postrun(**kwargs):
+    try:
+        flush_metrics_sync()
+    finally:
+        stack = getattr(_ctx_tokens_local, "stack", None)
+        if stack:
+            req_tok, tid_tok, tname_tok = stack.pop()
+            request_id_var.reset(req_tok)
+            task_id_var.reset(tid_tok)
+            task_name_var.reset(tname_tok)

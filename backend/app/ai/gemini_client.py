@@ -9,6 +9,7 @@ from redis.exceptions import WatchError
 from google import genai
 from google.genai import types
 from app.config import settings
+from app.core.metrics import record_gemini_rate_limit, record_gemini_throttle
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +137,7 @@ async def acquire_gemini_slots(
 
     cooldown_ttl = await redis.ttl(f"{_DAILY_COOLDOWN_PREFIX}{priority}")
     if cooldown_ttl and cooldown_ttl > 0:
+        record_gemini_throttle(priority, "daily_cooldown")
         raise GeminiThrottled(
             f"Gemini daily quota cooldown active ({priority})",
             retry_after=int(cooldown_ttl),
@@ -154,6 +156,7 @@ async def acquire_gemini_slots(
                 current = int(await pipe.get(key) or 0)
                 if current + n > ceiling:
                     await pipe.unwatch()
+                    record_gemini_throttle(priority, "rpm_budget")
                     raise GeminiThrottled(
                         f"Gemini {priority} budget of {ceiling}/{limit} per min spent",
                         retry_after=retry_after,
@@ -166,6 +169,7 @@ async def acquire_gemini_slots(
             except WatchError:
                 continue
 
+    record_gemini_throttle(priority, "contention")
     raise GeminiThrottled(
         f"Gemini budget contention on {limit}/min window", retry_after=2
     )
@@ -224,6 +228,8 @@ def _classify(exc: Exception) -> Exception:
         match = re.search(r"'retryDelay':\s*'(\d+)s'", str(exc))
         retry_after = int(match.group(1)) if match else None
         is_daily = any(marker in text for marker in _DAILY_QUOTA_MARKERS)
+        is_429 = "429" in text or "resource_exhausted" in text or "rate limit" in text
+        record_gemini_rate_limit("daily_quota" if is_daily else ("429" if is_429 else "transient"))
         return GeminiTransientError(
             f"Gemini temporarily unavailable: {exc}",
             retry_after=retry_after,

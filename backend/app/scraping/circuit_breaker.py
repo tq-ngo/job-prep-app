@@ -4,6 +4,7 @@ import logging
 import weakref
 from enum import Enum
 from dataclasses import dataclass
+from app.core.metrics import record_circuit_breaker_open
 from app.core.redis import create_worker_redis
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,7 @@ OPEN_DURATION_SECONDS = 90
 PROBE_TTL_SECONDS = 60
 STATE_TTL_SECONDS = OPEN_DURATION_SECONDS * 20
 CB_PREFIX = "cb:v1"
+OPEN_DOMAINS_SET_KEY = f"{CB_PREFIX}:open_domains"
 
 
 class CircuitBreaker:
@@ -115,6 +117,7 @@ class CircuitBreaker:
             pipe.delete(f"{CB_PREFIX}:{domain}:opened_at")
             pipe.delete(f"{CB_PREFIX}:{domain}:probe")
             pipe.delete(f"{CB_PREFIX}:{domain}:state")
+            pipe.srem(OPEN_DOMAINS_SET_KEY, domain)
             await pipe.execute()
 
     async def record_failure(self, domain: str):
@@ -138,16 +141,23 @@ class CircuitBreaker:
             await self._open_circuit(domain)
 
     async def _open_circuit(self, domain: str):
+        record_circuit_breaker_open()
         redis = self._get_redis()
         async with redis.pipeline(transaction=True) as pipe:
             pipe.set(f"{CB_PREFIX}:{domain}:state", CircuitState.OPEN.value, ex=STATE_TTL_SECONDS)
             pipe.set(f"{CB_PREFIX}:{domain}:opened_at", str(time.time()), ex=STATE_TTL_SECONDS)
             pipe.delete(f"{CB_PREFIX}:{domain}:probe")
+            pipe.sadd(OPEN_DOMAINS_SET_KEY, domain)
+            pipe.expire(OPEN_DOMAINS_SET_KEY, STATE_TTL_SECONDS)
             await pipe.execute()
 
     async def _set_state(self, domain: str, state: CircuitState):
         redis = self._get_redis()
-        await redis.set(f"{CB_PREFIX}:{domain}:state", state.value, ex=STATE_TTL_SECONDS)
+        async with redis.pipeline(transaction=True) as pipe:
+            pipe.set(f"{CB_PREFIX}:{domain}:state", state.value, ex=STATE_TTL_SECONDS)
+            if state != CircuitState.OPEN:
+                pipe.srem(OPEN_DOMAINS_SET_KEY, domain)
+            await pipe.execute()
 
 
 circuit_breaker = CircuitBreaker()

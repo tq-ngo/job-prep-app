@@ -59,8 +59,10 @@ async def fake_redis():
 @pytest.fixture(autouse=True)
 def patch_redis_and_limiter(fake_redis, monkeypatch):
     """Ensure all redis pool calls and slowapi limiter use in-memory fake redis."""
+    from app.core.metrics import reset_metrics_state
     from app.core.rate_limit import limiter
 
+    reset_metrics_state()
     limiter.enabled = False
 
     async def _mock_get_redis_pool():

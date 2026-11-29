@@ -1,20 +1,28 @@
 import asyncio
+import contextlib
 import logging
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.core.database import AsyncSessionLocal, assert_schema_current, engine
+from app.core.database import AsyncSessionLocal, assert_schema_current, engine, get_session
 from app.core.locks import acquire_lock
+from app.core.logging_config import configure_logging, init_sentry
+from app.core.observability import ObservabilityMiddleware, metrics_flush_loop, metrics_router
 from app.core.rate_limit import limiter
 from app.ai.gemini_client import verify_model
 from app.api.v1 import jobs, news, search, auth, tasks, sse, stats
+from app.core import redis as core_redis
 from app.core.redis import close_redis_pool, get_redis_pool
+
+configure_logging()
+init_sentry()
 
 logger = logging.getLogger(__name__)
 
@@ -67,14 +75,19 @@ async def lifespan(app: FastAPI):
         logger.warning("Could not check or enqueue startup scrape bootstrap: %s", exc)
 
     logger.info("Startup complete")
+    flush_task = asyncio.create_task(metrics_flush_loop(), name="metrics-flush-loop")
 
-    yield
-
-    logger.info("Shutting down...")
-    await sse.close_sse_hubs()
-    await close_redis_pool()
-    await engine.dispose()
-    logger.info("Shutdown complete")
+    try:
+        yield
+    finally:
+        logger.info("Shutting down...")
+        flush_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await flush_task
+        await sse.close_sse_hubs()
+        await close_redis_pool()
+        await engine.dispose()
+        logger.info("Shutdown complete")
 
 
 def create_app() -> FastAPI:
@@ -97,8 +110,19 @@ def create_app() -> FastAPI:
         allow_origins=settings.cors_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "Authorization", "X-CSRF-Token", "Last-Event-ID"],
+        allow_headers=[
+            "Content-Type",
+            "Authorization",
+            "X-CSRF-Token",
+            "Last-Event-ID",
+            "Idempotency-Key",
+            "X-Request-ID",
+        ],
+        expose_headers=["X-Request-ID", "Location", "ETag"],
     )
+    app.add_middleware(ObservabilityMiddleware)
+
+    app.include_router(metrics_router)
 
     app.include_router(auth.router, prefix="/api/v1/auth", tags=["Auth"])
     app.include_router(jobs.router, prefix="/api/v1/jobs", tags=["Jobs"])
@@ -114,12 +138,11 @@ def create_app() -> FastAPI:
         return {"status": "ok"}
 
     @app.get("/readyz")
-    async def readiness_check():
+    async def readiness_check(session: AsyncSession = Depends(get_session)):
         """Readiness probe verifying Postgres and Redis connectivity."""
         try:
-            async with AsyncSessionLocal() as session:
-                await session.execute(text("SELECT 1"))
-            redis = await get_redis_pool()
+            await session.execute(text("SELECT 1"))
+            redis = await core_redis.get_redis_pool()
             if not await redis.ping():
                 raise RuntimeError("Redis ping returned false")
         except Exception as exc:

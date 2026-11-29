@@ -108,6 +108,14 @@ class Settings(BaseSettings):
     LINKEDIN_ZERO_JOB_ALERT_THRESHOLD: int = Field(default=3, ge=1, le=100)
     LINKEDIN_ALERT_WEBHOOK_URL: str = Field(default="")
 
+    # ── Observability (Logging, Prometheus Metrics, Error Reporting) ──────
+    LOG_FORMAT: str = Field(default="json")
+    LOG_LEVEL: str = Field(default="INFO")
+    METRICS_ENABLED: bool = Field(default=True)
+    METRICS_TOKEN: str = Field(default="")
+    SENTRY_DSN: str = Field(default="")
+    SENTRY_TRACES_SAMPLE_RATE: float = Field(default=0.1, ge=0.0, le=1.0)
+
     @staticmethod
     def _normalize_pem(raw: str) -> str:
         val = (raw or "").strip()
@@ -227,6 +235,18 @@ class Settings(BaseSettings):
             parsed_webhook = urlparse(webhook_url)
             if parsed_webhook.scheme.lower() not in ("http", "https") or not parsed_webhook.hostname:
                 raise ValueError("LINKEDIN_ALERT_WEBHOOK_URL must be an http or https URL")
+        self.LOG_FORMAT = (self.LOG_FORMAT or "json").strip().lower()
+        if self.LOG_FORMAT not in ("json", "text"):
+            raise ValueError("LOG_FORMAT must be one of: json, text")
+        self.LOG_LEVEL = (self.LOG_LEVEL or "INFO").strip().upper()
+        if self.LOG_LEVEL not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
+            raise ValueError("LOG_LEVEL must be one of: DEBUG, INFO, WARNING, ERROR, CRITICAL")
+        sentry_dsn = self.SENTRY_DSN.strip()
+        if sentry_dsn:
+            parsed_dsn = urlparse(sentry_dsn)
+            if parsed_dsn.scheme.lower() not in ("http", "https") or not parsed_dsn.hostname:
+                raise ValueError("SENTRY_DSN must be an http or https URL")
+        self.SENTRY_DSN = sentry_dsn
         return self
 
     @property

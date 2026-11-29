@@ -24,6 +24,7 @@ from sqlmodel import select
 from app.core.auth_cookies import ACCESS_COOKIE
 from app.core.database import AsyncSessionLocal
 from app.core.events import JOBS_STREAM, KIND_ENRICHED, NEWS_STREAM, publish_job_event  # noqa: F401
+from app.core.metrics import sse_stream_closed, sse_stream_opened
 from app.core.rate_limit import limiter
 from app.core.redis import create_sse_redis, get_redis_pool
 from app.core.security import TOKEN_TYPE_ACCESS, TokenError, decode_token
@@ -327,6 +328,8 @@ async def _stream_from_hub(
         _parse_stream_id(last_event_id) if last_event_id else None
     )
 
+    stream_metric_key = "jobs" if event_name == "job" else "news"
+    sse_stream_opened(stream_metric_key)
     queue = await hub.subscribe()
     try:
         yield "retry: 3000\n\n"
@@ -384,6 +387,7 @@ async def _stream_from_hub(
     except asyncio.CancelledError:
         logger.info("SSE connection closed by client (%s)", event_name)
     finally:
+        sse_stream_closed(stream_metric_key)
         await hub.unsubscribe(queue)
         await _cleanup_stream_slot(streams_key, stream_id)
 
