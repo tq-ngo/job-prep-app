@@ -95,6 +95,7 @@ async def mock_db_session() -> AsyncGenerator[AsyncSession, None]:
                 term in str(idx.name or "")
                 for term in [
                     "trgm",
+                    "gin",
                     "hnsw",
                     "ix_jobs_feed",
                     "ix_jobs_scrape_status",

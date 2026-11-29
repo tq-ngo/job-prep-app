@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, Query, HTTPException, Request, Response
 from redis.exceptions import RedisError
@@ -16,7 +17,7 @@ from app.core.redis import get_cache_redis, get_redis_pool
 from app.models.job import Job
 from app.models.users import User
 from app.schemas.job import JobListResponse
-from app.api.v1.jobs import to_job_list_item
+from app.api.v1.jobs import build_job_filters, to_job_list_item
 from app.ai.embedder import generate_embedding
 from app.ai.gemini_client import GeminiTransientError, acquire_gemini_slots
 from app.api.v1.auth import get_current_user
@@ -74,6 +75,13 @@ async def semantic_search(
     ),
     page: int = Query(default=1, ge=1, le=_MAX_SEMANTIC_PAGES),
     page_size: int = Query(default=20, ge=1, le=50),
+    source: Optional[Literal["github", "linkedin"]] = Query(default=None, description="Filter by source"),
+    is_remote: Optional[bool] = Query(default=None),
+    min_salary: Optional[int] = Query(default=None, ge=0, le=10_000_000),
+    category: Optional[Literal["FAANG+", "Quant", "Others"]] = Query(default=None, description="Filter by category"),
+    work_type: Optional[Literal["remote", "hybrid", "onsite"]] = Query(default=None, description="Filter by work type"),
+    sponsorship: Optional[str] = Query(default=None, max_length=32, description="Filter by sponsorship"),
+    skill: Optional[str] = Query(default=None, max_length=50, description="Filter by technical skill"),
     session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
@@ -88,6 +96,19 @@ async def semantic_search(
             status_code=422,
             detail="Query must contain at least 2 non-whitespace characters",
         )
+
+    bind = session.get_bind()
+    is_postgres = bind is not None and bind.dialect.name == "postgresql"
+    filters, _ = build_job_filters(
+        is_postgres=is_postgres,
+        source=source,
+        is_remote=is_remote,
+        min_salary=min_salary,
+        category=category,
+        work_type=work_type,
+        sponsorship=sponsorship,
+        skill=skill,
+    )
 
     if not settings.GEMINI_API_KEY:
         raise HTTPException(status_code=503, detail="Semantic search is not configured")
@@ -106,16 +127,16 @@ async def semantic_search(
 
     offset = (page - 1) * page_size
 
-    # Raise HNSW ef_search on Postgres for better recall with filtered + paged queries.
-    bind = session.get_bind()
-    if bind is not None and bind.dialect.name == "postgresql":
-        await session.execute(text("SET LOCAL hnsw.ef_search = 100"))
+    # Raise HNSW ef_search on Postgres (higher when post-filters are active).
+    if is_postgres:
+        has_extra_filters = len(filters) > 2
+        ef_search = 200 if has_extra_filters else 100
+        await session.execute(text(f"SET LOCAL hnsw.ef_search = {ef_search}"))
 
     stmt = (
         select(Job)
         .options(defer(Job.embedding), defer(Job.description))
-        .where(Job.is_active == True)  # noqa: E712
-        .where(Job.canonical_id.is_(None))
+        .where(*filters)
         .where(Job.embedding != None)  # noqa: E711
         .order_by(Job.embedding.cosine_distance(query_embedding))
         .offset(offset)
@@ -124,8 +145,7 @@ async def semantic_search(
 
     count_stmt = (
         select(func.count(Job.id))
-        .where(Job.is_active == True)  # noqa: E712
-        .where(Job.canonical_id.is_(None))
+        .where(*filters)
         .where(Job.embedding != None)  # noqa: E711
     )
 

@@ -54,6 +54,80 @@ async def test_search_passes_through_retry_after(client: AsyncClient, auth_heade
     assert res.headers["retry-after"] == "26"
 
 
+@pytest.mark.integration
+async def test_semantic_search_validates_shared_filters_before_embedding(client: AsyncClient, auth_headers, gemini_key):
+    with patch("app.api.v1.search.generate_embedding", new=AsyncMock()) as embed:
+        res = await client.get(
+            "/api/v1/search/semantic",
+            params={"query_text": "backend", "sponsorship": "bogus"},
+            cookies=auth_headers["cookies"],
+        )
+    assert res.status_code == 422
+    embed.assert_not_awaited()
+
+
+@pytest.mark.integration
+async def test_semantic_search_applies_shared_job_filters(client: AsyncClient, auth_headers, gemini_key, mock_db_session):
+    import uuid
+    from app.models.job import Job
+
+    j1 = Job(
+        id=uuid.uuid4(),
+        external_id="sem-1",
+        source="github",
+        title="Backend Intern",
+        company="Google",
+        category="FAANG+",
+        is_remote=False,
+        sponsorship_status="sponsorship_available",
+        skills=["Python", "FastAPI"],
+        apply_url="https://google.com/jobs/1",
+        is_active=True,
+        canonical_id=None,
+        embedding=[0.1] * 768,
+    )
+    j2 = Job(
+        id=uuid.uuid4(),
+        external_id="sem-2",
+        source="linkedin",
+        title="Quant Intern",
+        company="Citadel",
+        category="Quant",
+        is_remote=True,
+        sponsorship_status="no_sponsorship",
+        skills=["C++"],
+        apply_url="https://citadel.com/jobs/2",
+        is_active=True,
+        canonical_id=None,
+        embedding=[0.1] * 768,
+    )
+    mock_db_session.add_all([j1, j2])
+    await mock_db_session.commit()
+
+    # On SQLite mock, stub cosine_distance ordering so we verify filter WHERE clauses.
+    from pgvector.sqlalchemy import Vector
+    from sqlalchemy import literal
+    with patch("app.api.v1.search._query_embedding", new=AsyncMock(return_value=[0.1] * 768)), patch.object(
+        Vector.Comparator, "cosine_distance", return_value=literal(0.0)
+    ):
+        res = await client.get(
+            "/api/v1/search/semantic",
+            params={
+                "query_text": "software intern",
+                "source": "github",
+                "category": "FAANG+",
+                "sponsorship": "sponsorship_available",
+                "skill": "Python",
+            },
+            cookies=auth_headers["cookies"],
+        )
+
+    assert res.status_code == 200
+    data = res.json()
+    assert data["total"] == 1
+    assert data["items"][0]["external_id"] == "sem-1"
+
+
 @pytest.mark.unit
 async def test_query_embeddings_are_cached(gemini_key):
     from app.api.v1.search import _query_embedding

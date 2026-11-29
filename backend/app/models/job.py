@@ -12,6 +12,7 @@ from sqlalchemy import (
     Uuid,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from pgvector.sqlalchemy import Vector
 import uuid
 
@@ -84,6 +85,12 @@ class Job(SQLModel, table=True):
             "queued_at",
             postgresql_where=text("scrape_status = 'queued'"),
         ),
+        Index(
+            "ix_jobs_skills_gin",
+            "skills",
+            postgresql_using="gin",
+            postgresql_ops={"skills": "jsonb_path_ops"},
+        ),
     )
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
@@ -138,7 +145,10 @@ class Job(SQLModel, table=True):
     # ashby, workday, smartrecruiters, linkedin, jsonld, readability), so
     # per-source yield can be measured.
     description_source: Optional[str] = Field(default=None, max_length=32)
-    skills: Optional[List[str]] = Field(default=None, sa_column=Column(JSON))
+    skills: Optional[List[str]] = Field(
+        default=None,
+        sa_column=Column(JSONB().with_variant(JSON(), "sqlite")),
+    )
     seniority_level: Optional[str] = None
     employment_type: Optional[str] = None
     is_remote: Optional[bool] = None

@@ -7,7 +7,8 @@ from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from redis.exceptions import RedisError
-from sqlalchemy import Text, and_, case, inspect as sa_inspect, or_
+from sqlalchemy import Text, and_, case, inspect as sa_inspect, or_, type_coerce
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 from sqlmodel import func, select
@@ -35,6 +36,139 @@ POPULAR_TECH_SKILLS = [
     "Azure", "Terraform", "MongoDB", "NoSQL", "Pandas", "NumPy", "Swift", "Kotlin",
     "Android", "iOS", "Microservices", "REST APIs", "System Design", "Distributed Systems"
 ]
+
+
+_CANONICAL_SKILLS = {skill.lower(): skill for skill in POPULAR_TECH_SKILLS}
+
+
+def _skill_variants(raw_skill: str) -> List[str]:
+    """Return deduplicated casing variants for GIN-indexed JSONB `@>` matching."""
+    cleaned = raw_skill.strip()
+    if not cleaned:
+        return []
+    candidates = [
+        cleaned,
+        _CANONICAL_SKILLS.get(cleaned.lower(), ""),
+        cleaned.lower(),
+        cleaned.upper(),
+        cleaned.title(),
+    ]
+    seen: set[str] = set()
+    variants: List[str] = []
+    for cand in candidates:
+        if cand and cand not in seen:
+            seen.add(cand)
+            variants.append(cand)
+    return variants
+
+
+def _escape_like(value: str) -> str:
+    return value.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def build_job_filters(
+    *,
+    is_postgres: bool,
+    source: Optional[str] = None,
+    is_remote: Optional[bool] = None,
+    min_salary: Optional[int] = None,
+    q: Optional[str] = None,
+    category: Optional[str] = None,
+    work_type: Optional[str] = None,
+    sponsorship: Optional[str] = None,
+    skill: Optional[str] = None,
+) -> tuple[list, dict]:
+    """
+    Build shared SQLAlchemy WHERE filters for active, canonical jobs.
+
+    Used by both `/api/v1/jobs/` and `/api/v1/search/semantic` so filter
+    semantics (sponsorship normalization, work_type, JSONB skill matching)
+    cannot drift across endpoints.
+    """
+    filters: list = [Job.is_active == True, Job.canonical_id.is_(None)]  # noqa: E712
+
+    if source:
+        filters.append(Job.source == source)
+
+    if is_remote is not None:
+        filters.append(Job.is_remote == is_remote)
+
+    if work_type:
+        wt = work_type.lower().strip()
+        if wt == "remote":
+            filters.append(or_(Job.is_remote == True, Job.location.ilike("%remote%")))  # noqa: E712
+        elif wt == "hybrid":
+            filters.append(or_(Job.location.ilike("%hybrid%"), Job.title.ilike("%hybrid%")))
+        else:
+            filters.append(
+                and_(
+                    or_(Job.is_remote == False, Job.is_remote.is_(None)),  # noqa: E712
+                    or_(
+                        Job.location.is_(None),
+                        and_(~Job.location.ilike("%remote%"), ~Job.location.ilike("%hybrid%")),
+                    ),
+                )
+            )
+
+    normalized_sponsorship = None
+    if sponsorship:
+        sp = sponsorship.lower().strip()
+        if sp in ("sponsorship_available", "f1_eligible", "cpt_opt", "h1b"):
+            normalized_sponsorship = "sponsorship_available"
+        elif sp in ("requires_citizenship", "citizenship"):
+            normalized_sponsorship = "citizenship"
+        elif sp in ("no_sponsorship", "not_sponsored", "none"):
+            normalized_sponsorship = "no_sponsorship"
+        else:
+            raise HTTPException(status_code=422, detail=f"Invalid sponsorship filter: {sponsorship!r}")
+        filters.append(Job.sponsorship_status == normalized_sponsorship)
+
+    sk_clean = None
+    if skill and skill.strip():
+        sk_clean = _escape_like(skill)
+        if is_postgres:
+            skill_clauses = [type_coerce(Job.skills, JSONB).contains([v]) for v in _skill_variants(skill)]
+            skill_clauses.append(Job.title.ilike(f"%{sk_clean}%", escape="\\"))
+            filters.append(or_(*skill_clauses))
+        else:
+            filters.append(
+                or_(
+                    Job.skills.cast(Text).ilike(f'%"{sk_clean}"%', escape="\\"),
+                    Job.skills.cast(Text).ilike(f'%{sk_clean}%', escape="\\"),
+                    Job.title.ilike(f"%{sk_clean}%", escape="\\"),
+                )
+            )
+
+    if min_salary is not None:
+        filters.append(Job.salary_min >= min_salary)
+
+    search_term = None
+    if q and q.strip():
+        search_term = _escape_like(q)
+        if is_postgres:
+            q_clauses = [
+                Job.title.ilike(f"%{search_term}%", escape="\\"),
+                Job.company.ilike(f"%{search_term}%", escape="\\"),
+                *(type_coerce(Job.skills, JSONB).contains([v]) for v in _skill_variants(q)),
+            ]
+            filters.append(or_(*q_clauses))
+        else:
+            filters.append(
+                or_(
+                    Job.title.ilike(f"%{search_term}%", escape="\\"),
+                    Job.company.ilike(f"%{search_term}%", escape="\\"),
+                    Job.skills.cast(Text).ilike(f'%{search_term}%', escape="\\"),
+                )
+            )
+
+    if category:
+        filters.append(Job.category == category)
+
+    return filters, {
+        "search_term": search_term,
+        "sk_clean": sk_clean,
+        "normalized_sponsorship": normalized_sponsorship,
+    }
 
 
 def _loaded_description(j: Job) -> str:
@@ -204,78 +338,25 @@ async def list_jobs(
 ):
     response.headers["Cache-Control"] = "private, no-store"
     offset = (page - 1) * page_size
-    base_filters = [Job.is_active == True, Job.canonical_id.is_(None)]  # noqa: E712
-    query = select(Job).options(defer(Job.embedding), defer(Job.description)).where(*base_filters)
-    count_query = select(func.count(Job.id)).where(*base_filters)
+    bind = session.get_bind()
+    is_postgres = bind is not None and bind.dialect.name == "postgresql"
+    filters, meta = build_job_filters(
+        is_postgres=is_postgres,
+        source=source,
+        is_remote=is_remote,
+        min_salary=min_salary,
+        q=q,
+        category=category,
+        work_type=work_type,
+        sponsorship=sponsorship,
+        skill=skill,
+    )
+    search_term = meta["search_term"]
+    sk_clean = meta["sk_clean"]
+    normalized_sponsorship = meta["normalized_sponsorship"]
 
-    if source:
-        query = query.where(Job.source == source)
-        count_query = count_query.where(Job.source == source)
-
-    if is_remote is not None:
-        query = query.where(Job.is_remote == is_remote)
-        count_query = count_query.where(Job.is_remote == is_remote)
-
-    if work_type:
-        wt = work_type.lower().strip()
-        if wt == "remote":
-            work_filter = or_(Job.is_remote == True, Job.location.ilike("%remote%"))  # noqa: E712
-        elif wt == "hybrid":
-            work_filter = or_(Job.location.ilike("%hybrid%"), Job.title.ilike("%hybrid%"))
-        else:
-            work_filter = and_(
-                or_(Job.is_remote == False, Job.is_remote.is_(None)),  # noqa: E712
-                or_(
-                    Job.location.is_(None),
-                    and_(~Job.location.ilike("%remote%"), ~Job.location.ilike("%hybrid%")),
-                ),
-            )
-        query = query.where(work_filter)
-        count_query = count_query.where(work_filter)
-
-    normalized_sponsorship = None
-    if sponsorship:
-        sp = sponsorship.lower().strip()
-        if sp in ("sponsorship_available", "f1_eligible", "cpt_opt", "h1b"):
-            normalized_sponsorship = "sponsorship_available"
-        elif sp in ("requires_citizenship", "citizenship"):
-            normalized_sponsorship = "citizenship"
-        elif sp in ("no_sponsorship", "not_sponsored", "none"):
-            normalized_sponsorship = "no_sponsorship"
-        else:
-            raise HTTPException(status_code=422, detail=f"Invalid sponsorship filter: {sponsorship!r}")
-        query = query.where(Job.sponsorship_status == normalized_sponsorship)
-        count_query = count_query.where(Job.sponsorship_status == normalized_sponsorship)
-
-    sk_clean = None
-    if skill and skill.strip():
-        sk_clean = skill.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        skill_filter = or_(
-            Job.skills.cast(Text).ilike(f'%"{sk_clean}"%', escape="\\"),
-            Job.skills.cast(Text).ilike(f'%{sk_clean}%', escape="\\"),
-            Job.title.ilike(f"%{sk_clean}%", escape="\\"),
-        )
-        query = query.where(skill_filter)
-        count_query = count_query.where(skill_filter)
-
-    if min_salary is not None:
-        query = query.where(Job.salary_min >= min_salary)
-        count_query = count_query.where(Job.salary_min >= min_salary)
-
-    search_term = None
-    if q and q.strip():
-        search_term = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        search_filter = or_(
-            Job.title.ilike(f"%{search_term}%", escape="\\"),
-            Job.company.ilike(f"%{search_term}%", escape="\\"),
-            Job.skills.cast(Text).ilike(f'%{search_term}%', escape="\\"),
-        )
-        query = query.where(search_filter)
-        count_query = count_query.where(search_filter)
-
-    if category:
-        query = query.where(Job.category == category)
-        count_query = count_query.where(Job.category == category)
+    query = select(Job).options(defer(Job.embedding), defer(Job.description)).where(*filters)
+    count_query = select(func.count(Job.id)).where(*filters)
 
     MAX_UI_JOBS = 500
     # Hash structured JSON (excluding sort_by, which never changes COUNT(*))

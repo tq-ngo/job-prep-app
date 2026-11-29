@@ -138,3 +138,18 @@ async def test_bfs_crawler_closes_session_before_http_fetch(monkeypatch):
     fetch_post_idx = events.index(("fetch", "https://example.com/news/post-1"))
     save_idx = events.index("save_article")
     assert seen_close_idx < fetch_post_idx < save_idx
+
+
+@pytest.mark.unit
+def test_build_job_filters_emits_jsonb_containment_on_postgres():
+    from sqlalchemy.dialects import postgresql
+    from sqlmodel import select
+    from app.api.v1.jobs import build_job_filters
+    from app.models.job import Job
+
+    filters, _ = build_job_filters(is_postgres=True, skill="python", q="graphql")
+    sql = str(select(Job).where(*filters).compile(dialect=postgresql.dialect()))
+    assert "@>" in sql
+    assert "LIKE" not in sql or "jobs.skills LIKE" not in sql
+    assert "jobs.skills::text" not in sql.lower()
+    assert "CAST(jobs.skills AS TEXT)" not in sql
