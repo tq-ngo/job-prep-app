@@ -46,10 +46,7 @@ htmlcov/
 .coverage
 coverage/
 
-# Local certs and DB backups
-infra/nginx/certs/*.pem
-infra/nginx/certs/*.key
-infra/nginx/certs/*.crt
+# Local DB backups
 infra/postgres/backups/
 
 # AGENTS

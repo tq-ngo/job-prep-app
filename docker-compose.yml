@@ -394,20 +394,13 @@ services:
         ipv4_address: 172.30.0.10
     ports:
       - "80:80"
-      - "443:443"
     environment:
       SERVER_NAME: ${SERVER_NAME:-localhost 127.0.0.1}
       NGINX_ENVSUBST_FILTER: "^SERVER_NAME$$"
-      NGINX_TLS_ENABLED: ${NGINX_TLS_ENABLED:-true}
-      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
-      REAL_IP_HEADER: ${REAL_IP_HEADER:-X-Forwarded-For}
     volumes:
       - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./infra/nginx/templates:/etc/nginx/templates:ro
       - ./infra/nginx/snippets:/etc/nginx/snippets:ro
-      - ./infra/nginx/tls.conf.template:/etc/nginx/tls.conf.template:ro
-      - ./infra/nginx/docker-entrypoint.d/25-tls-and-realip.sh:/docker-entrypoint.d/25-tls-and-realip.sh:ro
-      - ./infra/nginx/certs:/etc/nginx/certs:ro
     healthcheck:
       test: ["CMD-SHELL", "wget -qO /dev/null http://127.0.0.1/nginx-health || exit 1"]
       interval: 10s

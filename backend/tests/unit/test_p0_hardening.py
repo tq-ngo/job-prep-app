@@ -1,6 +1,5 @@
 """Unit tests for P0 production-hardening changes (concurrency, broker isolation, Nginx config)."""
 import logging
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -90,16 +89,3 @@ def test_check_broker_queue_depths_degrades_gracefully_on_error():
     fake_client.pipeline.side_effect = ConnectionError("broker unavailable")
 
     assert check_broker_queue_depths(redis_client=fake_client) == {}
-
-
-@pytest.mark.unit
-def test_nginx_entrypoint_and_templates_exist():
-    repo_root = Path(__file__).resolve().parents[3]
-    entrypoint = repo_root / "infra/nginx/docker-entrypoint.d/25-tls-and-realip.sh"
-    tls_tmpl = repo_root / "infra/nginx/tls.conf.template"
-    app_conf = repo_root / "infra/nginx/snippets/app.conf"
-
-    assert entrypoint.is_file()
-    assert tls_tmpl.is_file()
-    assert "$forwarded_proto" in app_conf.read_text()
-    assert "location = /readyz" in app_conf.read_text()

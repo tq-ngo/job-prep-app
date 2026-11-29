@@ -52,10 +52,6 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
 
-  nginx:
-    environment:
-      NGINX_TLS_ENABLED: "false"
-
   celery-flower:
     image: mher/flower:2.0
     restart: unless-stopped

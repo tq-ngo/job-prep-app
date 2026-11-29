@@ -1,9 +1,4 @@
-# NOTE: TLS is now built into tls.conf.template and enabled by default in
-# docker-compose.yml (NGINX_TLS_ENABLED=true). Mount fullchain.pem and
-# privkey.pem under ./infra/nginx/certs/ and set TRUSTED_PROXY_CIDRS in .env
-# if running behind an upstream load balancer/CDN.
-#
-# This example is kept for reference:
+# HTTPS for a real deployment — an example, not loaded by default.
 #
 # 1. Put certificates where the container can read them, e.g. mount
 #    /etc/letsencrypt/live/<domain>/ to /etc/nginx/certs/ (read-only).
