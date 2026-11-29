@@ -13,6 +13,7 @@ from app.core.url_guard import validate_crawl_url, UnsafeUrlError
         "metadata",
         "metadata.google.internal",
         "postgres",
+        "pgbouncer",
         "redis",
         "redis-cache",
         "redis-broker",

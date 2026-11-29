@@ -59,11 +59,44 @@ services:
       - max_wal_senders=3
       - -c
       - checkpoint_timeout=10min
+      - -c
+      - statement_timeout=30000
+      - -c
+      - idle_in_transaction_session_timeout=60000
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 5
+
+  pgbouncer:
+    build:
+      context: ./infra/pgbouncer
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    logging: *logging
+    <<: *hardening
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+    stop_grace_period: 15s
+    networks: [data]
+    environment:
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      PGBOUNCER_POOL_MODE: ${PGBOUNCER_POOL_MODE:-transaction}
+      PGBOUNCER_MAX_CLIENT_CONN: ${PGBOUNCER_MAX_CLIENT_CONN:-200}
+      PGBOUNCER_DEFAULT_POOL_SIZE: ${PGBOUNCER_DEFAULT_POOL_SIZE:-25}
+      PGBOUNCER_RESERVE_POOL_SIZE: ${PGBOUNCER_RESERVE_POOL_SIZE:-5}
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   redis:
     image: redis:7-alpine
@@ -155,6 +188,7 @@ services:
       SERVICE_ROLE: migrate
       APP_ENV: ${APP_ENV:-development}
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
+      DB_PGBOUNCER_ENABLED: "false"
       REDIS_URL: ${REDIS_URL:?set REDIS_URL in .env}
       REDIS_CACHE_URL: ${REDIS_CACHE_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-cache:6379/0}
       CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-broker:6379/0}
@@ -181,7 +215,8 @@ services:
       WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
       DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
       DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
-      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
+      DB_PGBOUNCER_ENABLED: ${DB_PGBOUNCER_ENABLED:-true}
+      DATABASE_URL: ${PGBOUNCER_DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:?set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@pgbouncer:6432/${POSTGRES_DB:?set POSTGRES_DB in .env}}
       REDIS_URL: ${REDIS_URL:?set REDIS_URL in .env}
       REDIS_CACHE_URL: ${REDIS_CACHE_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-cache:6379/0}
       CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-broker:6379/0}
@@ -204,6 +239,8 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+      pgbouncer:
+        condition: service_healthy
       postgres:
         condition: service_healthy
       redis:
@@ -229,7 +266,8 @@ services:
     environment:
       SERVICE_ROLE: worker
       APP_ENV: ${APP_ENV:-development}
-      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
+      DB_PGBOUNCER_ENABLED: ${DB_PGBOUNCER_ENABLED:-true}
+      DATABASE_URL: ${PGBOUNCER_DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:?set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@pgbouncer:6432/${POSTGRES_DB:?set POSTGRES_DB in .env}}
       REDIS_URL: ${REDIS_URL:?set REDIS_URL in .env}
       REDIS_CACHE_URL: ${REDIS_CACHE_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-cache:6379/0}
       CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-broker:6379/0}
@@ -240,6 +278,8 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+      pgbouncer:
+        condition: service_healthy
       postgres:
         condition: service_healthy
       redis:
@@ -271,7 +311,8 @@ services:
     environment:
       SERVICE_ROLE: worker
       APP_ENV: ${APP_ENV:-development}
-      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
+      DB_PGBOUNCER_ENABLED: ${DB_PGBOUNCER_ENABLED:-true}
+      DATABASE_URL: ${PGBOUNCER_DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:?set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@pgbouncer:6432/${POSTGRES_DB:?set POSTGRES_DB in .env}}
       REDIS_URL: ${REDIS_URL:?set REDIS_URL in .env}
       REDIS_CACHE_URL: ${REDIS_CACHE_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-cache:6379/0}
       CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-broker:6379/0}
@@ -284,6 +325,8 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+      pgbouncer:
+        condition: service_healthy
       postgres:
         condition: service_healthy
       redis:

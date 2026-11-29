@@ -18,6 +18,8 @@ from typing import Any, Awaitable, Callable
 
 from asgiref.sync import async_to_sync
 
+from app.core.database import worker_engine_scope
+
 # Default in-loop budget for a task body; celery_app sets the matching
 # global hard limit (DEFAULT_TASK_TIMEOUT + HARD_LIMIT_GRACE).
 DEFAULT_TASK_TIMEOUT = 300
@@ -29,7 +31,8 @@ def run_async(
     fn: Callable[..., Awaitable[Any]], *args: Any, timeout: float = DEFAULT_TASK_TIMEOUT
 ) -> Any:
     async def _runner():
-        async with asyncio.timeout(timeout):
-            return await fn(*args)
+        async with worker_engine_scope():
+            async with asyncio.timeout(timeout):
+                return await fn(*args)
 
     return async_to_sync(_runner)()

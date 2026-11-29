@@ -15,6 +15,9 @@ services:
   postgres:
     profiles: ["local-data"]
 
+  pgbouncer:
+    profiles: ["local-data"]
+
   redis:
     profiles: ["local-data"]
 
@@ -28,6 +31,9 @@ services:
     depends_on: !reset []
 
   backend:
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
+      DB_PGBOUNCER_ENABLED: ${DB_PGBOUNCER_ENABLED:-false}
     depends_on: !reset
       migrate:
         condition: service_completed_successfully
@@ -35,11 +41,17 @@ services:
       replicas: 2
 
   celery-worker-scraping:
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
+      DB_PGBOUNCER_ENABLED: ${DB_PGBOUNCER_ENABLED:-false}
     depends_on: !reset
       migrate:
         condition: service_completed_successfully
 
   celery-worker-ai:
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
+      DB_PGBOUNCER_ENABLED: ${DB_PGBOUNCER_ENABLED:-false}
     depends_on: !reset
       migrate:
         condition: service_completed_successfully

@@ -210,28 +210,29 @@ async def _crawl_news_site(self, url: str):
         return {"status": "skipped", "reason": "lock_held"}
 
     try:
+        parsed = urlparse(url)
+        is_index_page = parsed.path in ("", "/", "/news", "/latest", "/index.html")
+
+        if is_index_page:
+            from app.scraping.bfs_crawler import BFSNewsCrawler, CrawlConfig
+
+            config = CrawlConfig(
+                seed_url=url,
+                allowed_host_suffix=parsed.netloc,
+                max_pages=6,
+                max_depth=1,
+            )
+            crawler = BFSNewsCrawler(config)
+            stats = await crawler.run()
+            logger.info("BFS crawl completed for %s: %s", url, stats)
+            return stats
+
+        res = await http_scraper.fetch(url)
+        if not res or not res.text:
+            logger.error("Failed to fetch content from %s", url)
+            return {"status": "failed", "url": url}
+
         async with create_worker_session_ctx() as session:
-            parsed = urlparse(url)
-            is_index_page = parsed.path in ("", "/", "/news", "/latest", "/index.html")
-
-            if is_index_page:
-                from app.scraping.bfs_crawler import BFSNewsCrawler, CrawlConfig
-
-                config = CrawlConfig(
-                    seed_url=url,
-                    allowed_host_suffix=parsed.netloc,
-                    max_pages=6,
-                    max_depth=1,
-                )
-                crawler = BFSNewsCrawler(config)
-                stats = await crawler.run(session)
-                logger.info("BFS crawl completed for %s: %s", url, stats)
-                return stats
-
-            res = await http_scraper.fetch(url)
-            if not res or not res.text:
-                logger.error("Failed to fetch content from %s", url)
-                return {"status": "failed", "url": url}
 
             article = await save_article_and_queue_summary(url, res.text, session)
             if article:

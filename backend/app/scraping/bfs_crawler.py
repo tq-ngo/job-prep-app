@@ -1,11 +1,14 @@
 import asyncio
+from contextlib import asynccontextmanager
 import logging
 from collections import deque
 from dataclasses import dataclass, field
+from typing import Optional
 from urllib.parse import urlparse, urljoin
 from bs4 import BeautifulSoup
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.database import create_worker_session_ctx
 from app.scraping.dedup import dedup_engine
 from app.scraping.http_scraper import http_scraper
 
@@ -47,12 +50,24 @@ class BFSNewsCrawler:
         self.config = config
         self.seed_domain = urlparse(config.seed_url).netloc
 
-    async def run(self, session: AsyncSession) -> dict:
+    async def run(self, session: Optional[AsyncSession] = None) -> dict:
         """
         Execute the BFS crawl.
+
+        When `session` is omitted, opens short-lived worker sessions only around
+        DB reads/writes so no Postgres transaction is ever held open across
+        HTTP scraping I/O.
         NOTE: Circuit breaker admission is owned exclusively by http_scraper.fetch()
         so HALF_OPEN probe locks are never double-claimed and self-deadlocked.
         """
+        @asynccontextmanager
+        async def _session_ctx():
+            if session is not None:
+                yield session
+            else:
+                async with create_worker_session_ctx() as worker_session:
+                    yield worker_session
+
         state = CrawlState()
         state.enqueue(self.config.seed_url, depth=0)
 
@@ -66,9 +81,14 @@ class BFSNewsCrawler:
 
             # Do not mark/skip the depth-0 seed index page via dedup so repeated
             # index crawls can still discover new links posted on the homepage.
-            if depth > 0 and await dedup_engine.is_seen(url, session):
-                stats["skipped_dedup"] += 1
-                continue
+            if depth > 0:
+                async with _session_ctx() as db_session:
+                    seen = await dedup_engine.is_seen(url, db_session)
+                    if session is None and db_session.in_transaction():
+                        await db_session.rollback()
+                if seen:
+                    stats["skipped_dedup"] += 1
+                    continue
 
             try:
                 response = await http_scraper.fetch(url)
@@ -81,8 +101,13 @@ class BFSNewsCrawler:
                 # linked articles (depth > 0) as NewsArticle rows.
                 if depth > 0:
                     article = self._parse_article(url, html)
-                    await self._save_article(article, session)
-                    await dedup_engine.mark_seen(url, session, source_type="news")
+                    async with _session_ctx() as db_session:
+                        try:
+                            await self._save_article(article, db_session)
+                            await dedup_engine.mark_seen(url, db_session, source_type="news")
+                        except Exception:
+                            await db_session.rollback()
+                            raise
                     stats["new"] += 1
 
                 if depth < self.config.max_depth:
@@ -97,7 +122,8 @@ class BFSNewsCrawler:
                 await asyncio.sleep(self.config.per_url_delay_seconds)
 
             except Exception as exc:
-                await session.rollback()
+                if session is not None:
+                    await session.rollback()
                 logger.error("Error crawling %s: %s", url, exc)
                 stats["errors"] += 1
                 continue

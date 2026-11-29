@@ -40,8 +40,8 @@ jobs:
           docker compose config --quiet
           docker compose -f docker-compose.yml config --quiet
           docker compose -f docker-compose.yml -f docker-compose.ha.yml config --quiet
-      - name: Build production backend, frontend, and nginx images
-        run: docker compose -f docker-compose.yml build backend frontend nginx
+      - name: Build production backend, frontend, nginx, and pgbouncer images
+        run: docker compose -f docker-compose.yml build backend frontend nginx pgbouncer
       - name: Validate nginx config (HTTP, Real-IP, and TLS modes)
         # Upstream hosts only need to resolve; nginx -t doesn't connect.
         run: |
@@ -112,6 +112,15 @@ jobs:
         with:
           scan-type: "image"
           image-ref: "jobprep-nginx:latest"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: "CRITICAL,HIGH"
+      - name: Scan built pgbouncer image with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: "image"
+          image-ref: "jobprep-pgbouncer:latest"
           format: "table"
           exit-code: "1"
           ignore-unfixed: true

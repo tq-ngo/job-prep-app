@@ -16,6 +16,10 @@ class Settings(BaseSettings):
     )
     DB_POOL_SIZE: int = Field(default=5, ge=1, le=50)
     DB_MAX_OVERFLOW: int = Field(default=10, ge=0, le=100)
+    DB_PGBOUNCER_ENABLED: bool = Field(
+        default=False,
+        description="Enable transaction-mode PgBouncer compatibility (disables asyncpg prepared-statement cache and worker pool caching)",
+    )
     REDIS_URL: str = Field(...)
     # Dedicated evictable cache Redis (allkeys-lru). Falls back to REDIS_URL
     # in local dev/tests when unset so single-Redis setups keep working.
@@ -138,6 +142,14 @@ class Settings(BaseSettings):
                 # Browsers reject SameSite=None cookies without Secure outright.
                 raise ValueError("COOKIE_SAMESITE=none requires COOKIE_SECURE=true")
         return self
+
+    @property
+    def use_pgbouncer(self) -> bool:
+        return (
+            self.DB_PGBOUNCER_ENABLED
+            or ":6432/" in self.DATABASE_URL
+            or "@pgbouncer:" in self.DATABASE_URL
+        )
 
     @property
     def effective_redis_cache_url(self) -> str:
