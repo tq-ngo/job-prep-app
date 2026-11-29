@@ -230,7 +230,8 @@ describe("Edge Route Proxy (src/proxy.ts)", () => {
     expect(res.cookies.get("access_token")).toBeDefined();
   });
 
-  it("fails closed in production if JWT_SECRET is unset", async () => {
+  it("fails closed in production if JWT_PUBLIC_KEY and JWT_SECRET are unset", async () => {
+    delete process.env.JWT_PUBLIC_KEY;
     delete process.env.JWT_SECRET;
     delete process.env.SECRET_KEY;
     vi.stubEnv("NODE_ENV", "production");
@@ -250,5 +251,58 @@ describe("Edge Route Proxy (src/proxy.ts)", () => {
     const res = await proxy(req);
     expect(res.status).toBe(307);
     expect(res.headers.get("location")).toContain("/login");
+  });
+
+  it("verifies EdDSA tokens using JWT_PUBLIC_KEY only and rejects HS256 downgrade", async () => {
+    delete process.env.JWT_SECRET;
+    delete process.env.SECRET_KEY;
+    vi.stubEnv("NODE_ENV", "production");
+
+    const kp = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+    const spki = await crypto.subtle.exportKey("spki", kp.publicKey);
+    const b64Pem = Buffer.from(spki).toString("base64").match(/.{1,64}/g)!.join("\n");
+    const pubPem = `-----BEGIN PUBLIC KEY-----\n${b64Pem}\n-----END PUBLIC KEY-----`;
+    // Simulate single-line \n-escaped env formatting from .env
+    vi.stubEnv("JWT_PUBLIC_KEY", pubPem.replace(/\n/g, "\\n"));
+
+    const now = Math.floor(Date.now() / 1000);
+    const b64u = (obj: unknown) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+    const unsigned = `${b64u({ alg: "EdDSA", typ: "JWT" })}.${b64u({
+      sub: "user@example.com",
+      jti: "ed-jti-1",
+      typ: "access",
+      iss: "job-prep-app",
+      aud: "job-prep-app:api",
+      iat: now - 10,
+      exp: now + 3600,
+    })}`;
+    const sig = await crypto.subtle.sign("Ed25519", kp.privateKey, new TextEncoder().encode(unsigned));
+    const edToken = `${unsigned}.${Buffer.from(sig).toString("base64url")}`;
+
+    const okRes = await proxy(
+      new NextRequest("http://localhost:3000/jobs", {
+        headers: { cookie: `access_token=${edToken}` },
+      })
+    );
+    expect(okRes.status).toBe(200);
+
+    // Reject HS256 token forged with the public key as HMAC secret
+    const hsToken = await makeToken(
+      {
+        typ: "access",
+        iss: "job-prep-app",
+        aud: "job-prep-app:api",
+        exp: now + 3600,
+      },
+      pubPem,
+      "HS256"
+    );
+    const badRes = await proxy(
+      new NextRequest("http://localhost:3000/jobs", {
+        headers: { cookie: `access_token=${hsToken}` },
+      })
+    );
+    expect(badRes.status).toBe(307);
+    expect(badRes.headers.get("location")).toContain("/login");
   });
 });

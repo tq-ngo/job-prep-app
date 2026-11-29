@@ -117,3 +117,70 @@ def test_jwt_tampered_signature():
 
     with pytest.raises(TokenError, match="Invalid token"):
         decode_token(tampered, expected_type=TOKEN_TYPE_ACCESS)
+
+
+@pytest.mark.unit
+def test_jwt_eddsa_asymmetric_signing_and_alg_confusion_rejection(monkeypatch):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding,
+        NoEncryption,
+        PrivateFormat,
+        PublicFormat,
+    )
+    from app.config import Settings
+
+    priv = Ed25519PrivateKey.generate()
+    priv_pem = priv.private_bytes(
+        Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()
+    ).decode("utf-8")
+    pub_pem = priv.public_key().public_bytes(
+        Encoding.PEM, PublicFormat.SubjectPublicKeyInfo
+    ).decode("utf-8")
+
+    monkeypatch.setattr(settings, "JWT_PRIVATE_KEY", priv_pem)
+    monkeypatch.setattr(settings, "JWT_PUBLIC_KEY", pub_pem)
+
+    fam = new_token_family()
+    tok, _, _ = create_access_token("ed@example.com", family=fam)
+    assert jwt.get_unverified_header(tok)["alg"] == "EdDSA"
+
+    # Simulate a verifier process that holds ONLY JWT_PUBLIC_KEY (no private key / HS256 secret).
+    monkeypatch.setattr(settings, "JWT_PRIVATE_KEY", "")
+    decoded = decode_token(tok, expected_type=TOKEN_TYPE_ACCESS)
+    assert decoded["sub"] == "ed@example.com"
+
+    # Key-confusion attempt: manually sign HS256 using the public PEM as HMAC secret -> must reject.
+    import base64
+    import hashlib
+    import hmac
+    import json
+
+    def _b64u(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+    forged_header = _b64u(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
+    forged_payload = _b64u(json.dumps(decoded).encode())
+    signing_input = f"{forged_header}.{forged_payload}".encode("ascii")
+    forged_sig = _b64u(hmac.new(pub_pem.encode("utf-8"), signing_input, hashlib.sha256).digest())
+    forged_hs256 = f"{forged_header}.{forged_payload}.{forged_sig}"
+    with pytest.raises(TokenError, match="Invalid token"):
+        decode_token(forged_hs256, expected_type=TOKEN_TYPE_ACCESS)
+
+    # Also verify HS256 tokens signed with SECRET_KEY cannot verify when EdDSA public key is active.
+    hs_secret_tok = jwt.encode(decoded, settings.SECRET_KEY, algorithm="HS256")
+    with pytest.raises(TokenError, match="Invalid token"):
+        decode_token(hs_secret_tok, expected_type=TOKEN_TYPE_ACCESS)
+
+    # Off-dev Settings must reject missing JWT_PRIVATE_KEY.
+    with pytest.raises(ValueError, match="JWT_PRIVATE_KEY"):
+        Settings(
+            _env_file=None,
+            APP_ENV="production",
+            COOKIE_SECURE=True,
+            DATABASE_URL="postgresql+asyncpg://x/y",
+            REDIS_URL="redis://x",
+            CELERY_BROKER_URL="redis://x",
+            CELERY_RESULT_BACKEND="redis://x",
+            SECRET_KEY="s3cur3-r4nd0m-k3y-w1th-plenty-of-entropy-12345",
+        )

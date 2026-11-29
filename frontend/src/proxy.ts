@@ -29,8 +29,16 @@ export const SESSION_INVALID_REASON = 'session_invalid'
 export const PATHNAME_HEADER = 'x-app-pathname'
 
 const encoder = new TextEncoder()
-const keyCache = new Map<string, Promise<CryptoKey>>()
+const hmacKeyCache = new Map<string, Promise<CryptoKey>>()
+const ed25519KeyCache = new Map<string, Promise<CryptoKey>>()
 let warnedNoSecret = false
+
+function publicVerificationKey(): string | undefined {
+  const raw = process.env.JWT_PUBLIC_KEY?.trim()
+  if (!raw) return undefined
+  const normalized = raw.replace(/^["']|["']$/g, '').replace(/\\n/g, '\n').trim()
+  return normalized || undefined
+}
 
 function signingSecret(): string | undefined {
   return process.env.JWT_SECRET || process.env.SECRET_KEY || undefined
@@ -77,11 +85,11 @@ function isPrefetch(request: NextRequest): boolean {
   )
 }
 
-function getKey(secret: string): Promise<CryptoKey> {
-  let cached = keyCache.get(secret)
+function getHmacKey(secret: string): Promise<CryptoKey> {
+  let cached = hmacKeyCache.get(secret)
   if (!cached) {
-    if (keyCache.size >= 4) {
-      keyCache.clear()
+    if (hmacKeyCache.size >= 4) {
+      hmacKeyCache.clear()
     }
     cached = crypto.subtle.importKey(
       'raw',
@@ -90,7 +98,36 @@ function getKey(secret: string): Promise<CryptoKey> {
       false,
       ['verify'],
     )
-    keyCache.set(secret, cached)
+    hmacKeyCache.set(secret, cached)
+  }
+  return cached
+}
+
+function pemToSpkiBytes(pem: string): Uint8Array<ArrayBuffer> {
+  const body = pem
+    .replace(/-----BEGIN PUBLIC KEY-----/g, '')
+    .replace(/-----END PUBLIC KEY-----/g, '')
+    .replace(/\s+/g, '')
+  const bin = atob(body)
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+  return out
+}
+
+function getEd25519Key(pem: string): Promise<CryptoKey> {
+  let cached = ed25519KeyCache.get(pem)
+  if (!cached) {
+    if (ed25519KeyCache.size >= 4) {
+      ed25519KeyCache.clear()
+    }
+    cached = crypto.subtle.importKey(
+      'spki',
+      pemToSpkiBytes(pem),
+      'Ed25519',
+      false,
+      ['verify'],
+    )
+    ed25519KeyCache.set(pem, cached)
   }
   return cached
 }
@@ -118,13 +155,23 @@ async function hasValidSession(request: NextRequest): Promise<boolean> {
     const [h, p, sig] = parts
 
     const header = decodeJson(h)
-    if (header.alg !== 'HS256') return false
-
+    const pubPem = publicVerificationKey()
     const secret = signingSecret()
-    if (secret) {
+
+    if (pubPem) {
+      if (header.alg !== 'EdDSA') return false
+      const ok = await crypto.subtle.verify(
+        'Ed25519',
+        await getEd25519Key(pubPem),
+        b64urlToBytes(sig),
+        encoder.encode(`${h}.${p}`),
+      )
+      if (!ok) return false
+    } else if (secret) {
+      if (header.alg !== 'HS256') return false
       const ok = await crypto.subtle.verify(
         'HMAC',
-        await getKey(secret),
+        await getHmacKey(secret),
         b64urlToBytes(sig),
         encoder.encode(`${h}.${p}`),
       )
@@ -132,12 +179,12 @@ async function hasValidSession(request: NextRequest): Promise<boolean> {
     } else if (process.env.NODE_ENV === 'development') {
       if (!warnedNoSecret) {
         warnedNoSecret = true
-        console.warn('proxy: JWT_SECRET is unset; skipping edge signature check (dev only)')
+        console.warn('proxy: JWT_PUBLIC_KEY/JWT_SECRET unset; skipping edge signature check (dev only)')
       }
     } else {
       if (!warnedNoSecret) {
         warnedNoSecret = true
-        console.error('proxy: JWT_SECRET is unset; rejecting all sessions at the edge until it is configured')
+        console.error('proxy: JWT_PUBLIC_KEY is unset; rejecting all sessions at the edge until configured')
       }
       return false
     }

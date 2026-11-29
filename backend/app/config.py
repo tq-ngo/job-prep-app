@@ -64,6 +64,10 @@ class Settings(BaseSettings):
     # declared its own local ALGORITHM / ACCESS_TOKEN_EXPIRE_MINUTES and used
     # those instead, so changing these values here had no effect.
     ALGORITHM: str = "HS256"
+    # Asymmetric Ed25519 keys (EdDSA): backend signs with JWT_PRIVATE_KEY,
+    # frontend edge proxy verifies solely with JWT_PUBLIC_KEY. Required off dev.
+    JWT_PRIVATE_KEY: str = Field(default="")
+    JWT_PUBLIC_KEY: str = Field(default="")
     # Was 7 days for a single non-revocable token. Short-lived access tokens
     # bound the damage from a leaked one; the refresh token carries longevity.
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
@@ -91,10 +95,19 @@ class Settings(BaseSettings):
     # Next.js edge proxy.
     FRONTEND_URL: str = Field(default="http://localhost")
 
+    @staticmethod
+    def _normalize_pem(raw: str) -> str:
+        val = (raw or "").strip()
+        if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+            val = val[1:-1].strip()
+        return val.replace("\\n", "\n").strip()
+
     @model_validator(mode="after")
     def _require_secure_cookies_off_localhost(self) -> "Settings":
         self.APP_ENV = (self.APP_ENV or "development").strip().lower()
         self.SERVICE_ROLE = (self.SERVICE_ROLE or "api").strip().lower()
+        self.JWT_PRIVATE_KEY = self._normalize_pem(self.JWT_PRIVATE_KEY)
+        self.JWT_PUBLIC_KEY = self._normalize_pem(self.JWT_PUBLIC_KEY)
         if self.SERVICE_ROLE not in ("api", "worker", "migrate"):
             raise ValueError("SERVICE_ROLE must be one of: api, worker, migrate")
 
@@ -125,6 +138,51 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "SECRET_KEY must be a high-entropy secret of at least 32 characters off development"
                 )
+
+            if non_dev and not self.JWT_PRIVATE_KEY:
+                raise ValueError(
+                    "JWT_PRIVATE_KEY (Ed25519 PKCS#8 PEM) is required off development so the edge proxy holds only JWT_PUBLIC_KEY"
+                )
+
+            if self.JWT_PRIVATE_KEY or self.JWT_PUBLIC_KEY:
+                from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+                    Ed25519PrivateKey,
+                    Ed25519PublicKey,
+                )
+                from cryptography.hazmat.primitives.serialization import (
+                    Encoding,
+                    PublicFormat,
+                    load_pem_private_key,
+                    load_pem_public_key,
+                )
+
+                priv_pub_pem: str | None = None
+                if self.JWT_PRIVATE_KEY:
+                    try:
+                        priv = load_pem_private_key(self.JWT_PRIVATE_KEY.encode("utf-8"), password=None)
+                    except Exception as exc:
+                        raise ValueError(f"JWT_PRIVATE_KEY is not a valid PEM private key: {exc}") from exc
+                    if not isinstance(priv, Ed25519PrivateKey):
+                        raise ValueError("JWT_PRIVATE_KEY must be an Ed25519 private key")
+                    priv_pub_pem = priv.public_key().public_bytes(
+                        Encoding.PEM, PublicFormat.SubjectPublicKeyInfo
+                    ).decode("utf-8").strip()
+                    if not self.JWT_PUBLIC_KEY:
+                        self.JWT_PUBLIC_KEY = priv_pub_pem
+
+                if self.JWT_PUBLIC_KEY:
+                    try:
+                        pub = load_pem_public_key(self.JWT_PUBLIC_KEY.encode("utf-8"))
+                    except Exception as exc:
+                        raise ValueError(f"JWT_PUBLIC_KEY is not a valid PEM public key: {exc}") from exc
+                    if not isinstance(pub, Ed25519PublicKey):
+                        raise ValueError("JWT_PUBLIC_KEY must be an Ed25519 public key")
+                    if priv_pub_pem is not None:
+                        loaded_pub_pem = pub.public_bytes(
+                            Encoding.PEM, PublicFormat.SubjectPublicKeyInfo
+                        ).decode("utf-8").strip()
+                        if loaded_pub_pem != priv_pub_pem:
+                            raise ValueError("JWT_PUBLIC_KEY does not match JWT_PRIVATE_KEY")
 
             # Credentialed CORS with a wildcard makes Starlette echo back any
             # Origin, so every site on the internet could make cookie-carrying

@@ -67,7 +67,7 @@ AI features stay off until `GEMINI_API_KEY` is set. Google sign-in stays off unt
 docker compose -f docker-compose.yml up --build -d
 ```
 
-For production also set `APP_ENV=production`, `COOKIE_SECURE=true`, your domain in `SERVER_NAME`, `CORS_ORIGINS`, `SITE_URL`, and `FRONTEND_URL`, and mount TLS certificates at `infra/nginx/certs/{fullchain.pem,privkey.pem}` (production compose uses `NGINX_TLS_ENABLED=auto` to enable TLS 1.2/1.3 + HSTS whenever certs are present; set `NGINX_TLS_ENABLED=true` to require TLS fail-closed, or run `./infra/nginx/gen-dev-cert.sh` for local HTTPS testing). If terminating TLS at an upstream ALB/CDN instead, set `NGINX_TLS_ENABLED=false` and configure `TRUSTED_PROXY_CIDRS` so `nginx` rate limits on real client IPs.
+For production also set `APP_ENV=production`, `COOKIE_SECURE=true`, generate an Ed25519 JWT keypair via `./scripts/gen-jwt-keys.sh` (`JWT_PRIVATE_KEY` for backend; only `JWT_PUBLIC_KEY` is passed to Next.js), your domain in `SERVER_NAME`, `CORS_ORIGINS`, `SITE_URL`, and `FRONTEND_URL`, and mount TLS certificates at `infra/nginx/certs/{fullchain.pem,privkey.pem}` (production compose uses `NGINX_TLS_ENABLED=auto` to enable TLS 1.2/1.3 + HSTS whenever certs are present; set `NGINX_TLS_ENABLED=true` to require TLS fail-closed, or run `./infra/nginx/gen-dev-cert.sh` for local HTTPS testing). If terminating TLS at an upstream ALB/CDN instead, set `NGINX_TLS_ENABLED=false` and configure `TRUSTED_PROXY_CIDRS` so `nginx` rate limits on real client IPs.
 
 For multi-node HA with external managed Postgres (with PITR) and managed HA Redis:
 

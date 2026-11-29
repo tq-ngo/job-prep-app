@@ -105,6 +105,35 @@ def new_token_family() -> str:
     return str(uuid.uuid4())
 
 
+def _signing_alg_and_key() -> tuple[str, str]:
+    """Use asymmetric EdDSA when JWT_PRIVATE_KEY is configured, else HS256 in dev."""
+    priv = (settings.JWT_PRIVATE_KEY or "").strip().replace("\\n", "\n")
+    if priv:
+        return "EdDSA", priv
+    return settings.ALGORITHM, settings.SECRET_KEY
+
+
+def _verify_alg_and_key() -> tuple[str, str]:
+    """Verify with the EdDSA public key when configured, deriving from private key if needed."""
+    pub = (settings.JWT_PUBLIC_KEY or "").strip().replace("\\n", "\n")
+    if pub:
+        return "EdDSA", pub
+    priv = (settings.JWT_PRIVATE_KEY or "").strip().replace("\\n", "\n")
+    if priv:
+        from cryptography.hazmat.primitives.serialization import (
+            Encoding,
+            PublicFormat,
+            load_pem_private_key,
+        )
+
+        loaded = load_pem_private_key(priv.encode("utf-8"), password=None)
+        derived = loaded.public_key().public_bytes(
+            Encoding.PEM, PublicFormat.SubjectPublicKeyInfo
+        ).decode("utf-8")
+        return "EdDSA", derived
+    return settings.ALGORITHM, settings.SECRET_KEY
+
+
 def _create_token(
     subject: str,
     token_type: str,
@@ -128,7 +157,8 @@ def _create_token(
         "iss": _ISSUER,
         "aud": _AUDIENCE,
     }
-    return jwt.encode(payload, settings.SECRET_KEY, algorithm=ALGORITHM), jti, expire
+    alg, key = _signing_alg_and_key()
+    return jwt.encode(payload, key, algorithm=alg), jti, expire
 
 
 def create_access_token(
@@ -168,11 +198,12 @@ def decode_token(token: str, expected_type: str) -> Dict[str, Any]:
     `algorithms` is pinned to a single value so a token with `alg: none`
     (or an attacker-chosen algorithm) is rejected outright.
     """
+    alg, key = _verify_alg_and_key()
     try:
         payload = jwt.decode(
             token,
-            settings.SECRET_KEY,
-            algorithms=[ALGORITHM],
+            key,
+            algorithms=[alg],
             audience=_AUDIENCE,
             issuer=_ISSUER,
             # Reject tokens missing any claim the rest of the app relies on,
