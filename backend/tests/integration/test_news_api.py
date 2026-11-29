@@ -88,12 +88,15 @@ async def test_news_allows_regular_user_url_submit_and_only_serves_today(
         "app.api.v1.news.crawl_news_site.delay", return_value=fake_task
     ):
         post_res = await client.post(
-            "/api/v1/news/scrape?url=https://example.com/article",
+            "/api/v1/news/scrape",
+            json={"url": "https://example.com/article"},
             cookies=auth_headers["cookies"],
             headers=auth_headers["headers"],
         )
     assert post_res.status_code == 202
+    assert post_res.headers["location"] == "/api/v1/tasks/task-news-user-1"
     assert post_res.json()["task_id"] == "task-news-user-1"
+    assert post_res.json()["status_url"] == "/api/v1/tasks/task-news-user-1"
 
     # Manual LinkedIn refresh endpoint was removed.
     old_refresh = await client.post(

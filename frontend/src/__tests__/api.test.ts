@@ -318,5 +318,29 @@ describe("API Client & Interceptors (src/lib/api.ts)", () => {
       expect(result).toHaveLength(1);
       expect(result[0].title).toBe("New AI Model");
     });
+
+    it("newsApi.triggerScrape sends url in JSON body rather than query string", async () => {
+      let capturedUrl: string | undefined;
+      let capturedParams: unknown;
+      let capturedBody: unknown;
+      apiClient.defaults.adapter = async (config) => {
+        capturedUrl = config.url;
+        capturedParams = config.params;
+        capturedBody = typeof config.data === "string" ? JSON.parse(config.data) : config.data;
+        return {
+          data: { status: "accepted", task_id: "t-123", status_url: "/api/v1/tasks/t-123" },
+          status: 202,
+          statusText: "Accepted",
+          headers: {},
+          config,
+        };
+      };
+
+      const res = await newsApi.triggerScrape("https://example.com/ai");
+      expect(capturedUrl).toBe("/api/v1/news/scrape");
+      expect(capturedParams).toBeUndefined();
+      expect(capturedBody).toEqual({ url: "https://example.com/ai" });
+      expect(res.task_id).toBe("t-123");
+    });
   });
 });

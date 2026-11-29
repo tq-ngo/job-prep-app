@@ -5,7 +5,7 @@ import logging
 import uuid
 from typing import List, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from redis.exceptions import RedisError
 from sqlalchemy import Text, and_, case, inspect as sa_inspect, or_, type_coerce
 from sqlalchemy.dialects.postgresql import JSONB
@@ -15,6 +15,12 @@ from sqlmodel import func, select
 
 from app.api.v1.auth import get_current_user, require_admin, require_csrf
 from app.core.database import get_session
+from app.core.http_hygiene import (
+    IdempotencyGuard,
+    build_weak_etag,
+    etag_matches,
+    not_modified_response,
+)
 from app.core.rate_limit import limiter
 from app.core.redis import get_cache_redis
 from app.core.task_owner import record_task_owner
@@ -36,7 +42,6 @@ POPULAR_TECH_SKILLS = [
     "Azure", "Terraform", "MongoDB", "NoSQL", "Pandas", "NumPy", "Swift", "Kotlin",
     "Android", "iOS", "Microservices", "REST APIs", "System Design", "Distributed Systems"
 ]
-
 
 _CANONICAL_SKILLS = {skill.lower(): skill for skill in POPULAR_TECH_SKILLS}
 
@@ -449,7 +454,9 @@ async def list_jobs(
 @limiter.limit("10/minute")
 async def trigger_scrape(
     request: Request,
+    response: Response,
     source: str,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     current_user: User = Depends(require_admin),
     _: None = Depends(require_csrf),
 ):
@@ -459,47 +466,69 @@ async def trigger_scrape(
         "linkedin": scrape_linkedin,
     }
 
-    if source == "all":
-        task_ids = []
-        for src_name, src_task in task_map.items():
-            if src_name == "github":
-                task = await asyncio.to_thread(src_task.delay)
-            else:
-                task = await asyncio.to_thread(
-                    src_task.delay,
-                    "https://www.linkedin.com/jobs/search/?keywords=software+engineer+intern",
-                )
-            task_ids.append({"source": src_name, "task_id": task.id})
-        await record_task_owner([t["task_id"] for t in task_ids], current_user.id)
-        combined_task_id = ",".join([t["task_id"] for t in task_ids])
-        return {
-            "status": "accepted",
-            "task_id": combined_task_id,
-            "tasks": task_ids,
-            "message": f"Triggered {len(task_ids)} scrapers (each will self-skip if already running)",
-        }
-
-    if source not in task_map:
+    if source != "all" and source not in task_map:
         raise HTTPException(
             status_code=422,
             detail=f"Unknown source '{source}'. Valid: {list(task_map.keys()) + ['all']}",
         )
 
-    if source == "linkedin":
-        task = await asyncio.to_thread(
-            task_map[source].delay,
-            "https://www.linkedin.com/jobs/search/?keywords=software+engineer+intern",
-        )
-    else:
-        task = await asyncio.to_thread(task_map[source].delay)
-    await record_task_owner([task.id], current_user.id)
+    guard = IdempotencyGuard(
+        scope="jobs_scrape",
+        user_id=current_user.id,
+        idempotency_key=idempotency_key,
+        fingerprint_payload={"source": source},
+    )
+    replay = await guard.begin()
+    if replay is not None:
+        if replay.location:
+            response.headers["Location"] = replay.location
+        return replay.body
 
-    return {
-        "status": "accepted",
-        "task_id": task.id,
-        "message": f"Scraping {source} in background (will self-skip if already running)",
-        "status_url": f"/api/v1/tasks/{task.id}",
-    }
+    try:
+        if source == "all":
+            task_ids = []
+            for src_name, src_task in task_map.items():
+                if src_name == "github":
+                    task = await asyncio.to_thread(src_task.delay)
+                else:
+                    task = await asyncio.to_thread(
+                        src_task.delay,
+                        "https://www.linkedin.com/jobs/search/?keywords=software+engineer+intern",
+                    )
+                task_ids.append({"source": src_name, "task_id": task.id})
+            await record_task_owner([t["task_id"] for t in task_ids], current_user.id)
+            combined_task_id = ",".join([t["task_id"] for t in task_ids])
+            status_url = f"/api/v1/tasks/{combined_task_id}"
+            body = {
+                "status": "accepted",
+                "task_id": combined_task_id,
+                "tasks": task_ids,
+                "message": f"Triggered {len(task_ids)} scrapers (each will self-skip if already running)",
+                "status_url": status_url,
+            }
+        else:
+            if source == "linkedin":
+                task = await asyncio.to_thread(
+                    task_map[source].delay,
+                    "https://www.linkedin.com/jobs/search/?keywords=software+engineer+intern",
+                )
+            else:
+                task = await asyncio.to_thread(task_map[source].delay)
+            await record_task_owner([task.id], current_user.id)
+            status_url = f"/api/v1/tasks/{task.id}"
+            body = {
+                "status": "accepted",
+                "task_id": task.id,
+                "message": f"Scraping {source} in background (will self-skip if already running)",
+                "status_url": status_url,
+            }
+    except Exception:
+        await guard.release()
+        raise
+
+    await guard.complete(body=body, location=status_url)
+    response.headers["Location"] = status_url
+    return body
 
 
 @router.get("/{job_id}", response_model=JobRead)
@@ -512,8 +541,14 @@ async def get_job(
     current_user: User = Depends(get_current_user),
 ):
     """Get a single active job by ID."""
-    response.headers["Cache-Control"] = "private, no-store"
+    cache_control = "private, no-cache"
     job = await session.get(Job, job_id)
     if not job or not job.is_active:
         raise HTTPException(status_code=404, detail="Job not found")
-    return to_job_read(job)
+    payload = to_job_read(job)
+    etag = build_weak_etag(payload)
+    if etag_matches(request.headers.get("if-none-match"), etag):
+        return not_modified_response(etag=etag, cache_control=cache_control)
+    response.headers["Cache-Control"] = cache_control
+    response.headers["ETag"] = etag
+    return payload

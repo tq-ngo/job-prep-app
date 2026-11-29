@@ -1,7 +1,11 @@
 from datetime import datetime
 from typing import Optional, List
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import uuid
+
+
+class NewsScrapeRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=2048)
 
 class NewsRead(BaseModel):
     id: uuid.UUID

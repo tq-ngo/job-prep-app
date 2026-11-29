@@ -309,11 +309,14 @@ async def test_sse_generator_replays_last_event_id_and_deduplicates_live_events(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    "path",
-    ["/api/v1/jobs/scrape/github", "/api/v1/news/scrape?url=https://example.com"],
+    ("path", "json_body"),
+    [
+        ("/api/v1/jobs/scrape/github", None),
+        ("/api/v1/news/scrape", {"url": "https://example.com"}),
+    ],
 )
-async def test_scrape_routes_require_csrf(client: AsyncClient, auth_headers, path):
-    res = await client.post(path, cookies=auth_headers["cookies"])  # no X-CSRF-Token
+async def test_scrape_routes_require_csrf(client: AsyncClient, auth_headers, path, json_body):
+    res = await client.post(path, json=json_body, cookies=auth_headers["cookies"])  # no X-CSRF-Token
     assert res.status_code == 403
 
 

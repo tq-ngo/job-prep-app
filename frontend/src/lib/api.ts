@@ -287,7 +287,7 @@ export const newsApi = {
     return data;
   },
   triggerScrape: async (url: string) => {
-    const { data } = await apiClient.post("/api/v1/news/scrape", null, { params: { url } });
+    const { data } = await apiClient.post("/api/v1/news/scrape", { url });
     return data;
   },
 };
