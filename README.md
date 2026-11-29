@@ -55,7 +55,14 @@ docker compose up --build -d
 | http://127.0.0.1:8000/docs    | API docs (dev only; disabled when `APP_ENV=production`)              |
 | http://127.0.0.1:5555         | Flower, the Celery dashboard (dev only; `FLOWER_BASIC_AUTH` login)   |
 
-Migrations run automatically when the backend starts. The board fills as Celery Beat runs the crawlers (GitHub hourly, LinkedIn daily), or automatically on first startup when the database is empty.
+Migrations run automatically when the backend starts, and the one-shot `bootstrap` job (`python -m app.tasks.bootstrap`) seeds initial crawls when the database is empty. Thereafter Celery Beat runs the crawlers on schedule (GitHub hourly, LinkedIn daily, Google News daily).
+
+### Observability, DLQ & Rolling Deploys
+
+- **Structured logs & correlation:** Nginx, FastAPI, and Celery emit structured JSON logs (`LOG_FORMAT=json`) and propagate `X-Request-ID` end-to-end (Nginx `$req_id` → FastAPI ASGI middleware → Celery message headers).
+- **Prometheus metrics:** Internal endpoint `http://backend:8000/metrics` exports request latency histograms, active SSE stream counts, Celery queue depths, Gemini 429/throttle counters, circuit-breaker opens, DLQ depth, and job status counts (blocked externally on Nginx with `404`; optionally guarded by `METRICS_TOKEN`).
+- **Dead-letter & failed jobs (admin only):** Terminal Celery task failures persist in Redis (`celery:dlq`) beyond `result_expires`, surfaced via `GET/POST/DELETE /api/v1/tasks/dlq`. Jobs with `scrape_status='failed'` are listed and retried via `GET /api/v1/jobs/failed` and `POST /api/v1/jobs/failed/retry`.
+- **Rolling deploys & expand/contract migrations:** Probe `GET /readyz` (deep Postgres + Redis + non-draining check) on load balancers; Nginx uses dynamic DNS resolution (`resolver` + runtime upstream variables) so replaced backend/frontend containers are picked up within 10s. Always author Alembic schema changes in expand/contract phases (add nullable columns/indexes first, deploy new code, then drop deprecated columns in a follow-up migration).
 
 AI features stay off until `GEMINI_API_KEY` is set. Google sign-in stays off until `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are set; register the redirect URI `http://localhost/api/v1/auth/google/callback`.
 
