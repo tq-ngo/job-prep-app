@@ -233,7 +233,6 @@ async def _crawl_news_site(self, url: str):
             return {"status": "failed", "url": url}
 
         async with create_worker_session_ctx() as session:
-
             article = await save_article_and_queue_summary(url, res.text, session)
             if article:
                 return {"status": "success", "article_id": str(article.id), "title": article.title}
@@ -356,7 +355,7 @@ async def _summarize_article(self, article_id: str, throttle_attempt: int = 0):
     # 2. Gemini summarization with no open DB transaction.
     try:
         async with worker_redis_ctx() as redis:
-            await acquire_gemini_slots(redis)
+            await acquire_gemini_slots(redis, 1, priority="background")
         summary, categories, tags = await summarize_with_ai(
             title, content, fallback_on_transient=False
         )
@@ -377,7 +376,7 @@ async def _summarize_article(self, article_id: str, throttle_attempt: int = 0):
     except GeminiTransientError as exc:
         if exc.is_daily_quota:
             async with worker_redis_ctx() as redis:
-                await set_daily_quota_cooldown(redis, exc.retry_after or 900)
+                await set_daily_quota_cooldown(redis, exc.retry_after or 900, scope="background")
             summary, categories, tags = extractive_summary(title, content)
         elif self.request.retries < self.max_retries:
             countdown = (exc.retry_after or 30) + random.randint(2, 10)

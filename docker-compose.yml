@@ -235,6 +235,7 @@ services:
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-flash}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini-embedding-001}
       GEMINI_REQUESTS_PER_MINUTE: ${GEMINI_REQUESTS_PER_MINUTE:-4}
+      GEMINI_SEARCH_RESERVED_RPM: ${GEMINI_SEARCH_RESERVED_RPM:-1}
       GEMINI_RATE_LIMIT: ${GEMINI_RATE_LIMIT:-2/m}
       # Trust X-Forwarded-* only from nginx (fixed address on edge network).
       FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-172.30.0.10}
@@ -277,6 +278,7 @@ services:
       LINKEDIN_LI_AT: ${LINKEDIN_LI_AT:-}
       GEMINI_RATE_LIMIT: ${GEMINI_RATE_LIMIT:-2/m}
       GEMINI_REQUESTS_PER_MINUTE: ${GEMINI_REQUESTS_PER_MINUTE:-4}
+      GEMINI_SEARCH_RESERVED_RPM: ${GEMINI_SEARCH_RESERVED_RPM:-1}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -324,6 +326,7 @@ services:
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini-embedding-001}
       GEMINI_RATE_LIMIT: ${GEMINI_RATE_LIMIT:-2/m}
       GEMINI_REQUESTS_PER_MINUTE: ${GEMINI_REQUESTS_PER_MINUTE:-4}
+      GEMINI_SEARCH_RESERVED_RPM: ${GEMINI_SEARCH_RESERVED_RPM:-1}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -367,6 +370,7 @@ services:
       CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-broker:6379/1}
       GEMINI_RATE_LIMIT: ${GEMINI_RATE_LIMIT:-2/m}
       GEMINI_REQUESTS_PER_MINUTE: ${GEMINI_REQUESTS_PER_MINUTE:-4}
+      GEMINI_SEARCH_RESERVED_RPM: ${GEMINI_SEARCH_RESERVED_RPM:-1}
     volumes:
       - celerybeat_data:/var/lib/celery
     depends_on:

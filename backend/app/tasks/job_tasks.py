@@ -322,7 +322,7 @@ async def _enrich_job_with_ai(self, job_id: str, claim: Optional[str] = None, ta
         if job_description:
             needs_attrs = not existing_skills
             calls_needed = CALLS_PER_ENRICHMENT if needs_attrs else 1
-            await acquire_gemini_slots(redis, calls_needed)
+            await acquire_gemini_slots(redis, calls_needed, priority="background")
 
             if needs_attrs:
                 attrs = await extract_job_attributes(job_title, job_description)
@@ -397,7 +397,7 @@ async def _enrich_job_with_ai(self, job_id: str, claim: Optional[str] = None, ta
 
     except GeminiTransientError as exc:
         if exc.is_daily_quota:
-            await set_daily_quota_cooldown(redis, exc.retry_after or 900)
+            await set_daily_quota_cooldown(redis, exc.retry_after or 900, scope="background")
             await _end_claim(jid, claimed_at, "raw")
             logger.warning("Daily Gemini quota exhausted; cooling down and deferring job %s", job_id)
             return "throttled"

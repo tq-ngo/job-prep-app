@@ -19,7 +19,7 @@ from app.models.users import User
 from app.schemas.job import JobListResponse
 from app.api.v1.jobs import build_job_filters, to_job_list_item
 from app.ai.embedder import generate_embedding
-from app.ai.gemini_client import GeminiTransientError, acquire_gemini_slots
+from app.ai.gemini_client import GeminiTransientError, acquire_gemini_slots, set_daily_quota_cooldown
 from app.api.v1.auth import get_current_user
 
 logger = logging.getLogger(__name__)
@@ -51,8 +51,13 @@ async def _query_embedding(query_text: str) -> list[float]:
         logger.warning("Embedding cache read failed; continuing without cache: %s", exc)
 
     state_redis = await get_redis_pool()
-    await acquire_gemini_slots(state_redis)
-    embedding = await generate_embedding(normalized, task_type="RETRIEVAL_QUERY")
+    await acquire_gemini_slots(state_redis, 1, priority="search")
+    try:
+        embedding = await generate_embedding(normalized, task_type="RETRIEVAL_QUERY")
+    except GeminiTransientError as exc:
+        if exc.is_daily_quota:
+            await set_daily_quota_cooldown(state_redis, exc.retry_after or 900, scope="search")
+        raise
 
     if cache_redis is not None:
         try:

@@ -71,6 +71,30 @@ async def test_budget_zero_disables_limiting(fake_redis, monkeypatch):
     assert await fake_redis.keys("gemini:slots:*") == []
 
 
+@pytest.mark.unit
+async def test_background_quota_reserves_headroom_for_live_search(fake_redis, budget, monkeypatch):
+    from app.ai.gemini_client import set_daily_quota_cooldown
+
+    monkeypatch.setattr(settings, "GEMINI_SEARCH_RESERVED_RPM", 1)
+    # limit=4, reserved=1 -> background cap is 3 (1 job=2 + 1 summary=1 = 3).
+    await acquire_gemini_slots(fake_redis, 2, priority="background")
+    await acquire_gemini_slots(fake_redis, 1, priority="background")
+    with pytest.raises(GeminiThrottled):
+        await acquire_gemini_slots(fake_redis, 1, priority="background")
+
+    # Reserved 1/min slot remains available for live semantic search.
+    await acquire_gemini_slots(fake_redis, 1, priority="search")
+
+    # Background daily cooldown pauses background work without blocking search.
+    await set_daily_quota_cooldown(fake_redis, 300, scope="background")
+    with pytest.raises(GeminiThrottled, match="background"):
+        await acquire_gemini_slots(fake_redis, 1, priority="background")
+
+    # On the next minute window, live search works even while background cooldown is active.
+    with patch("app.ai.gemini_client.time.time", return_value=6_000_090.0):
+        await acquire_gemini_slots(fake_redis, 1, priority="search")
+
+
 # ── Rate parsing ────────────────────────────────────────────────────────
 
 @pytest.mark.unit

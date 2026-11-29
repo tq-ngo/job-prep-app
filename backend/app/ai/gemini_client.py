@@ -3,7 +3,7 @@ import logging
 import re
 import time
 import weakref
-from typing import Optional, Type, TypeVar
+from typing import Literal, Optional, Type, TypeVar
 from pydantic import BaseModel
 from redis.exceptions import WatchError
 from google import genai
@@ -82,26 +82,49 @@ class GeminiThrottled(GeminiTransientError):
 
 
 _SLOTS_PREFIX = "gemini:slots:"
-_DAILY_COOLDOWN_KEY = "gemini:daily_cooldown"
+_DAILY_COOLDOWN_PREFIX = "gemini:daily_cooldown:"
 _SLOT_WINDOW_SECONDS = 60
 _MAX_WATCH_RETRIES = 5
 
 
-async def set_daily_quota_cooldown(redis, seconds: int = 900) -> None:
-    """Pause background Gemini calls when daily quota is exhausted."""
+async def set_daily_quota_cooldown(
+    redis,
+    seconds: int = 900,
+    scope: Literal["search", "background"] = "background",
+) -> None:
+    """Pause Gemini calls for `scope` when its daily quota is exhausted."""
     try:
-        await redis.setex(_DAILY_COOLDOWN_KEY, max(60, int(seconds)), "1")
+        await redis.setex(f"{_DAILY_COOLDOWN_PREFIX}{scope}", max(60, int(seconds)), "1")
     except Exception as exc:
-        logger.warning("Failed to record Gemini daily cooldown: %s", exc)
+        logger.warning("Failed to record Gemini daily cooldown (%s): %s", scope, exc)
 
 
-async def acquire_gemini_slots(redis, n: int = 1) -> None:
+def _effective_slot_ceiling(limit: int, n: int, priority: Literal["search", "background"]) -> int:
+    """
+    Reserve `GEMINI_SEARCH_RESERVED_RPM` headroom for live `search` queries.
+    Caps reservation so background work requiring `n` calls (e.g. 2 per job)
+    is never deadlocked when `limit >= n`.
+    """
+    if priority != "background":
+        return limit
+    reserved = max(0, settings.GEMINI_SEARCH_RESERVED_RPM)
+    if reserved == 0 or limit <= n:
+        return limit
+    return max(n, limit - reserved)
+
+
+async def acquire_gemini_slots(
+    redis,
+    n: int = 1,
+    priority: Literal["search", "background"] = "search",
+) -> None:
     """
     Atomically reserve `n` Gemini calls from the project-wide per-minute
     budget (settings.GEMINI_REQUESTS_PER_MINUTE), or raise GeminiThrottled.
 
-    Uses WATCH/MULTI/EXEC so concurrent callers cannot overshoot or leak
-    reservations on crash, while remaining compatible with fakeredis.
+    `priority="background"` respects `GEMINI_SEARCH_RESERVED_RPM` headroom so
+    background enrichment/news batches cannot exhaust live search quota.
+    `priority="search"` can draw from the full project limit.
     """
     limit = settings.GEMINI_REQUESTS_PER_MINUTE
     if limit <= 0:
@@ -111,12 +134,15 @@ async def acquire_gemini_slots(redis, n: int = 1) -> None:
             f"One operation needs {n} Gemini calls but GEMINI_REQUESTS_PER_MINUTE={limit}"
         )
 
-    cooldown_ttl = await redis.ttl(_DAILY_COOLDOWN_KEY)
+    cooldown_ttl = await redis.ttl(f"{_DAILY_COOLDOWN_PREFIX}{priority}")
     if cooldown_ttl and cooldown_ttl > 0:
         raise GeminiThrottled(
-            "Gemini daily quota cooldown active", retry_after=int(cooldown_ttl), is_daily_quota=True
+            f"Gemini daily quota cooldown active ({priority})",
+            retry_after=int(cooldown_ttl),
+            is_daily_quota=True,
         )
 
+    ceiling = _effective_slot_ceiling(limit, n, priority)
     now = time.time()
     key = f"{_SLOTS_PREFIX}{int(now // _SLOT_WINDOW_SECONDS)}"
     retry_after = int(_SLOT_WINDOW_SECONDS - now % _SLOT_WINDOW_SECONDS) + 1
@@ -126,10 +152,11 @@ async def acquire_gemini_slots(redis, n: int = 1) -> None:
             try:
                 await pipe.watch(key)
                 current = int(await pipe.get(key) or 0)
-                if current + n > limit:
+                if current + n > ceiling:
                     await pipe.unwatch()
                     raise GeminiThrottled(
-                        f"Gemini budget of {limit}/min spent", retry_after=retry_after
+                        f"Gemini {priority} budget of {ceiling}/{limit} per min spent",
+                        retry_after=retry_after,
                     )
                 pipe.multi()
                 pipe.incrby(key, n)

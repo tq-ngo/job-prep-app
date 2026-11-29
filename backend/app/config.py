@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     # workers or two task types each got the full allowance. Default sits
     # under the free tier's 5/min. 0 disables the shared budget.
     GEMINI_REQUESTS_PER_MINUTE: int = Field(default=4, ge=0)
+    # Calls/min reserved exclusively for live user semantic search queries so
+    # background enrichment/news batches cannot starve search (default 1 of 4 = 25%).
+    GEMINI_SEARCH_RESERVED_RPM: int = Field(default=1, ge=0)
 
     # Service role scopes secret & HTTP validation:
     # - "api" (default): requires SECRET_KEY and HTTP cookie/CORS invariants.
