@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from pydantic import ValidationError
+from redis.exceptions import RedisError
 from sqlalchemy import String, all_, bindparam, func, or_, text, update
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlmodel import select
@@ -173,39 +174,148 @@ def scrape_linkedin(self, search_url: str):
     return run_async(_scrape_linkedin, self, search_url, self.request.id, timeout=SCRAPE_TIMEOUT)
 
 
+LINKEDIN_ZERO_STREAK_KEY = "scrape:linkedin:zero_streak"
+LINKEDIN_COOKIE_INDEX_KEY = "scrape:linkedin:cookie_idx"
+
+
+async def _select_linkedin_cookies(redis) -> list[str]:
+    """Build and rotate the active `li_at` cookie pool across runs."""
+    pool = list(settings.linkedin_cookie_pool)
+    for env_val in re.split(
+        r"[\s,]+",
+        f"{os.getenv('LINKEDIN_COOKIES', '')} {os.getenv('LINKEDIN_LI_AT', '')}",
+    ):
+        cleaned = env_val.strip()
+        if cleaned and cleaned not in pool:
+            pool.append(cleaned)
+
+    if len(pool) <= 1:
+        return pool
+
+    try:
+        idx = int(await redis.incr(LINKEDIN_COOKIE_INDEX_KEY)) - 1
+    except RedisError:
+        idx = 0
+    offset = idx % len(pool)
+    return pool[offset:] + pool[:offset]
+
+
+async def _send_linkedin_zero_job_alert(
+    *,
+    task_id: str,
+    streak: int,
+    threshold: int,
+) -> None:
+    """Emit structured alert log and optional SSRF-checked webhook for 0-job streaks."""
+    logger.error(
+        "[%s] ALERT: LinkedIn scrape returned 0 jobs for %d consecutive runs "
+        "(threshold=%d) — inspect proxies or session cookies",
+        task_id,
+        streak,
+        threshold,
+    )
+    webhook_url = settings.LINKEDIN_ALERT_WEBHOOK_URL.strip()
+    if not webhook_url:
+        return
+
+    try:
+        import httpx
+
+        from app.core.url_guard import validate_crawl_url
+
+        safe_webhook = await asyncio.to_thread(validate_crawl_url, webhook_url)
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+            resp = await client.post(
+                safe_webhook,
+                json={
+                    "event": "linkedin_zero_jobs_alert",
+                    "task_id": task_id,
+                    "consecutive_zero_runs": streak,
+                    "threshold": threshold,
+                },
+            )
+            resp.raise_for_status()
+    except Exception as exc:
+        logger.warning("[%s] LinkedIn zero-job alert webhook failed: %s", task_id, exc)
+
+
+async def _record_linkedin_run_outcome(redis, *, task_id: str, found_jobs: bool) -> int:
+    """Track consecutive zero-job LinkedIn runs in Redis and alert at threshold."""
+    if found_jobs:
+        try:
+            await redis.delete(LINKEDIN_ZERO_STREAK_KEY)
+        except RedisError as exc:
+            logger.debug("[%s] Could not reset LinkedIn zero streak: %s", task_id, exc)
+        return 0
+
+    threshold = max(1, settings.LINKEDIN_ZERO_JOB_ALERT_THRESHOLD)
+    try:
+        streak = int(await redis.incr(LINKEDIN_ZERO_STREAK_KEY))
+    except RedisError as exc:
+        logger.warning("[%s] Could not increment LinkedIn zero streak: %s", task_id, exc)
+        streak = 1
+
+    if streak >= threshold:
+        await _send_linkedin_zero_job_alert(
+            task_id=task_id,
+            streak=streak,
+            threshold=threshold,
+        )
+    else:
+        logger.warning(
+            "[%s] LinkedIn returned no jobs (consecutive_zero_runs=%d/%d) — "
+            "possible rate limit or anti-bot block",
+            task_id,
+            streak,
+            threshold,
+        )
+    return streak
+
+
 async def _scrape_linkedin(self, search_url: str, task_id: str = None):
-    logger.info("[%s] Starting LinkedIn scrape for %s", task_id or self.request.id, search_url)
+    effective_task_id = str(task_id or self.request.id or "linkedin")
+    logger.info("[%s] Starting LinkedIn scrape for %s", effective_task_id, search_url)
     redis = create_worker_redis()
     lock_key = "scrape_lock:linkedin"
 
     lock_token = await acquire_lock(redis, lock_key, SCRAPE_LOCK_TTL_SECONDS)
     if not lock_token:
-        logger.info("[%s] LinkedIn scrape already running — skipping (lock held)", task_id)
+        logger.info("[%s] LinkedIn scrape already running — skipping (lock held)", effective_task_id)
         await redis.aclose(close_connection_pool=True)
         return {"status": "skipped", "reason": "lock_held"}
 
-    li_at = os.getenv("LINKEDIN_LI_AT", "")
+    cookie_pool = await _select_linkedin_cookies(redis)
+    proxy_pool = settings.linkedin_proxy_pool
 
     async def progress_tracker(percent: int, message: str):
         self.update_state(
             state="PROGRESS",
             meta={"percent": percent, "message": message},
-            task_id=task_id or self.request.id,
+            task_id=effective_task_id,
         )
 
     try:
         start_time = time.monotonic()
-        scraper = LinkedInScraper()
+        scraper = LinkedInScraper(proxy_urls=proxy_pool)
         raw_jobs = await scraper.fetch_jobs(
             base_search_url=search_url,
-            li_at_cookie=li_at,
+            li_at_cookie=cookie_pool[0] if cookie_pool else "",
             max_pages=5,
             progress_callback=progress_tracker,
+            cookie_pool=cookie_pool,
         )
 
         if not raw_jobs:
-            logger.warning("[%s] LinkedIn returned no jobs — possible rate limit or anti-bot block", task_id)
-            return {"status": "failed", "reason": "no_jobs_returned"}
+            streak = await _record_linkedin_run_outcome(
+                redis, task_id=effective_task_id, found_jobs=False
+            )
+            return {
+                "status": "failed",
+                "reason": "no_jobs_returned",
+                "consecutive_zero_runs": streak,
+            }
+
+        await _record_linkedin_run_outcome(redis, task_id=effective_task_id, found_jobs=True)
 
         total_stats = {
             "inserted": 0, "updated": 0, "skipped": 0, "linked": 0,

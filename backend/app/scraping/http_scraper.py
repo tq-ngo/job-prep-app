@@ -27,8 +27,19 @@ class TLSImpersonateScraper:
     HTTP Engine using curl_cffi to bypass JA3/JA4 TLS fingerprinting checks.
     Impersonates real Chrome browser handshakes at the C layer.
     """
-    def __init__(self, proxy_url: Optional[str] = None):
-        self.proxy_url = proxy_url
+    def __init__(
+        self,
+        proxy_url: Optional[str] = None,
+        proxy_urls: Optional[list[str]] = None,
+    ):
+        pool: list[str] = []
+        for candidate in ([proxy_url] if proxy_url else []) + list(proxy_urls or []):
+            cleaned = (candidate or "").strip()
+            if cleaned and cleaned not in pool:
+                pool.append(cleaned)
+        self.proxy_urls = pool
+        self.proxy_url = pool[0] if pool else None
+        self._proxy_index = 0
         self.default_headers = {
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
@@ -43,6 +54,13 @@ class TLSImpersonateScraper:
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         }
 
+    def _next_proxy(self) -> Optional[str]:
+        if not self.proxy_urls:
+            return None
+        selected = self.proxy_urls[self._proxy_index % len(self.proxy_urls)]
+        self._proxy_index = (self._proxy_index + 1) % len(self.proxy_urls)
+        return selected
+
     async def fetch_page(
         self,
         url: str,
@@ -50,6 +68,7 @@ class TLSImpersonateScraper:
         base_backoff: float = 2.0,
         headers: Optional[Dict[str, str]] = None,
         max_redirects: int = 5,
+        proxy_url: Optional[str] = None,
     ) -> Optional[str]:
         """
         Fetches a target URL with TLS impersonation, automatic retries,
@@ -57,7 +76,6 @@ class TLSImpersonateScraper:
         credential stripping, and response-size caps.
         """
         base_headers = {**self.default_headers, **(headers or {})}
-        proxies = {"http": self.proxy_url, "https": self.proxy_url} if self.proxy_url else None
 
         try:
             target = await asyncio.to_thread(resolve_crawl_target, url)
@@ -82,6 +100,8 @@ class TLSImpersonateScraper:
             hop: CrawlTarget = target
             domain = urlparse(hop.url).netloc.lower()
             hop_headers = dict(base_headers)
+            attempt_proxy = proxy_url if proxy_url is not None else self._next_proxy()
+            proxies = {"http": attempt_proxy, "https": attempt_proxy} if attempt_proxy else None
             if not await _admit(domain):
                 return None
 

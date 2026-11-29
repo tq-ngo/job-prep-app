@@ -1,3 +1,6 @@
+import re
+from urllib.parse import urlparse
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field, model_validator
 
@@ -97,6 +100,13 @@ class Settings(BaseSettings):
     # callback all share it, so cookies set by the callback are visible to the
     # Next.js edge proxy.
     FRONTEND_URL: str = Field(default="http://localhost")
+
+    # ── LinkedIn Scraping, Proxy Rotation & Alerting ─────────────────────
+    LINKEDIN_LI_AT: str = Field(default="")
+    LINKEDIN_COOKIES: str = Field(default="")
+    LINKEDIN_PROXY_URLS: str = Field(default="")
+    LINKEDIN_ZERO_JOB_ALERT_THRESHOLD: int = Field(default=3, ge=1, le=100)
+    LINKEDIN_ALERT_WEBHOOK_URL: str = Field(default="")
 
     @staticmethod
     def _normalize_pem(raw: str) -> str:
@@ -202,6 +212,21 @@ class Settings(BaseSettings):
             if self.COOKIE_SAMESITE == "none" and not self.COOKIE_SECURE:
                 # Browsers reject SameSite=None cookies without Secure outright.
                 raise ValueError("COOKIE_SAMESITE=none requires COOKIE_SECURE=true")
+
+        for proxy_url in self.linkedin_proxy_pool:
+            parsed_proxy = urlparse(proxy_url)
+            if (
+                parsed_proxy.scheme.lower() not in ("http", "https", "socks5", "socks5h")
+                or not parsed_proxy.hostname
+            ):
+                raise ValueError(
+                    "LINKEDIN_PROXY_URLS entries must be http, https, socks5, or socks5h URLs with a hostname"
+                )
+        webhook_url = self.LINKEDIN_ALERT_WEBHOOK_URL.strip()
+        if webhook_url:
+            parsed_webhook = urlparse(webhook_url)
+            if parsed_webhook.scheme.lower() not in ("http", "https") or not parsed_webhook.hostname:
+                raise ValueError("LINKEDIN_ALERT_WEBHOOK_URL must be an http or https URL")
         return self
 
     @property
@@ -227,6 +252,21 @@ class Settings(BaseSettings):
     @property
     def google_oauth_configured(self) -> bool:
         return bool(self.GOOGLE_CLIENT_ID and self.GOOGLE_CLIENT_SECRET)
+
+    @property
+    def linkedin_proxy_pool(self) -> list[str]:
+        return [p.strip() for p in re.split(r"[\s,]+", self.LINKEDIN_PROXY_URLS) if p.strip()]
+
+    @property
+    def linkedin_cookie_pool(self) -> list[str]:
+        seen: set[str] = set()
+        pool: list[str] = []
+        for raw in re.split(r"[\s,]+", f"{self.LINKEDIN_COOKIES} {self.LINKEDIN_LI_AT}"):
+            cookie = raw.strip()
+            if cookie and cookie not in seen:
+                seen.add(cookie)
+                pool.append(cookie)
+        return pool
 
 
 settings = Settings()

@@ -10,8 +10,8 @@ from app.scraping.http_scraper import TLSImpersonateScraper
 logger = logging.getLogger(__name__)
 
 class LinkedInScraper:
-    def __init__(self):
-        self.http_scraper = TLSImpersonateScraper()
+    def __init__(self, proxy_urls: Optional[List[str]] = None):
+        self.http_scraper = TLSImpersonateScraper(proxy_urls=proxy_urls)
 
     async def _random_delay(self, min_ms: int = 500, max_ms: int = 1500):
         await asyncio.sleep(random.uniform(min_ms, max_ms) / 1000)
@@ -21,9 +21,13 @@ class LinkedInScraper:
         base_search_url: str, 
         li_at_cookie: str = "",
         max_pages: int = 5,
-        progress_callback: Optional[Callable[[int, str], Awaitable[None]]] = None
+        progress_callback: Optional[Callable[[int, str], Awaitable[None]]] = None,
+        cookie_pool: Optional[List[str]] = None,
     ) -> List[Dict]:
         extracted_jobs = []
+        cookies = [c.strip() for c in (cookie_pool or []) if c and c.strip()]
+        if not cookies and li_at_cookie and li_at_cookie.strip():
+            cookies = [li_at_cookie.strip()]
         
         # Parse search parameters from base_search_url
         parsed_url = urlparse(base_search_url)
@@ -48,7 +52,8 @@ class LinkedInScraper:
                 percent = int((page_num / max_pages) * 100)
                 await progress_callback(percent, f"Scraping LinkedIn page {page_num + 1}/{max_pages}")
 
-            req_headers = {"Cookie": f"li_at={li_at_cookie}"} if li_at_cookie else None
+            active_cookie = cookies[page_num % len(cookies)] if cookies else ""
+            req_headers = {"Cookie": f"li_at={active_cookie}"} if active_cookie else None
             html_content = await self.http_scraper.fetch_page(guest_api_url, headers=req_headers)
             if not html_content or not html_content.strip():
                 logger.info(f"No more job results returned at offset {offset}")

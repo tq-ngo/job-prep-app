@@ -16,7 +16,8 @@ import nh3
 from bs4 import BeautifulSoup
 from markdownify import markdownify
 
-from app.scraping.http_scraper import http_scraper
+from app.config import settings
+from app.scraping.http_scraper import TLSImpersonateScraper, http_scraper
 
 logger = logging.getLogger(__name__)
 
@@ -92,11 +93,27 @@ def _extract_linkedin_id(apply_url: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
+_linkedin_scraper_cache: tuple[tuple[str, ...], Optional[TLSImpersonateScraper]] = ((), None)
+
+
+def _get_linkedin_http_scraper() -> TLSImpersonateScraper:
+    """Return a proxy-rotating scraper for LinkedIn JD fetches when proxies are configured."""
+    global _linkedin_scraper_cache
+    pool = tuple(settings.linkedin_proxy_pool)
+    if not pool:
+        return http_scraper
+    cached_pool, cached_scraper = _linkedin_scraper_cache
+    if cached_scraper is None or cached_pool != pool:
+        cached_scraper = TLSImpersonateScraper(proxy_urls=list(pool))
+        _linkedin_scraper_cache = (pool, cached_scraper)
+    return cached_scraper
+
+
 async def _from_linkedin(external_id: str) -> Optional[str]:
     if not _SAFE_DIGITS_RE.match(external_id):
         return None
     url = f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{external_id}"
-    html = await http_scraper.fetch_page(url)
+    html = await _get_linkedin_http_scraper().fetch_page(url)
     if not html:
         return None
     inner = _first_text(
