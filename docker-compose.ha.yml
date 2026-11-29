@@ -1,0 +1,51 @@
+# Production HA overlay for external managed PostgreSQL (with PITR backups)
+# and external managed HA Redis (replication/Sentinel/Cluster).
+#
+# Prerequisites in .env:
+#   DATABASE_URL, REDIS_URL, REDIS_CACHE_URL, CELERY_BROKER_URL, CELERY_RESULT_BACKEND
+#   pointed at your managed HA endpoints (e.g. RDS + ElastiCache/Memorystore).
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.ha.yml up -d --build
+#
+# Note: Only one active celery-beat scheduler should run against a given broker
+# unless using a distributed beat scheduler lock (e.g. RedBeat).
+
+services:
+  postgres:
+    profiles: ["local-data"]
+
+  redis:
+    profiles: ["local-data"]
+
+  redis-cache:
+    profiles: ["local-data"]
+
+  migrate:
+    depends_on: !reset []
+
+  backend:
+    depends_on: !reset
+      migrate:
+        condition: service_completed_successfully
+    deploy:
+      replicas: 2
+
+  celery-worker-scraping:
+    depends_on: !reset
+      migrate:
+        condition: service_completed_successfully
+
+  celery-worker-ai:
+    depends_on: !reset
+      migrate:
+        condition: service_completed_successfully
+
+  celery-beat:
+    depends_on: !reset
+      migrate:
+        condition: service_completed_successfully
+      celery-worker-scraping:
+        condition: service_healthy
+      celery-worker-ai:
+        condition: service_healthy

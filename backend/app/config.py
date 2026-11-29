@@ -14,6 +14,8 @@ class Settings(BaseSettings):
         ...,  # "..." means required — no default
         description="PostgreSQL connection URL (asyncpg dialect)",
     )
+    DB_POOL_SIZE: int = Field(default=5, ge=1, le=50)
+    DB_MAX_OVERFLOW: int = Field(default=10, ge=0, le=100)
     REDIS_URL: str = Field(...)
     # Dedicated evictable cache Redis (allkeys-lru). Falls back to REDIS_URL
     # in local dev/tests when unset so single-Redis setups keep working.

@@ -48,6 +48,17 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    # Headroom for multi-worker uvicorn + Celery workers and WAL replication/PITR.
+    command:
+      - postgres
+      - -c
+      - max_connections=150
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=3
+      - -c
+      - checkpoint_timeout=10min
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
@@ -133,14 +144,17 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=64m,noexec,nosuid
-    mem_limit: 512m
-    cpus: 1.0
+    mem_limit: 768m
+    cpus: 2.0
     pids_limit: 256
     stop_grace_period: 30s
     networks: [edge, data, egress]
     environment:
       SERVICE_ROLE: api
       APP_ENV: ${APP_ENV:-development}
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
       REDIS_URL: ${REDIS_URL:?set REDIS_URL in .env}
       REDIS_CACHE_URL: ${REDIS_CACHE_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-cache:6379/0}

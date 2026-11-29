@@ -46,5 +46,8 @@ htmlcov/
 .coverage
 coverage/
 
+# Local DB backups
+infra/postgres/backups/
+
 # AGENTS
 AGENTS.md

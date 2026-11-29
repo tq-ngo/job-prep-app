@@ -24,10 +24,11 @@ def _engine_kwargs(pool_size: int, max_overflow: int) -> dict:
     return kwargs
 
 
-# Creates a connection pool to PostgreSQL
+# Creates a connection pool to PostgreSQL (sized per API worker so multi-worker
+# uvicorn does not exceed Postgres max_connections).
 engine = create_async_engine(
     settings.DATABASE_URL,
-    **_engine_kwargs(pool_size=10, max_overflow=20),
+    **_engine_kwargs(pool_size=settings.DB_POOL_SIZE, max_overflow=settings.DB_MAX_OVERFLOW),
 )
 
 AsyncSessionLocal = async_sessionmaker(

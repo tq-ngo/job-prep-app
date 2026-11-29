@@ -35,10 +35,11 @@ jobs:
       - uses: actions/checkout@v4
       # Compose's ${VAR} interpolation reads .env.
       - run: cp .env.example .env
-      - name: Validate compose (dev = base + override, and production)
+      - name: Validate compose (dev, production, and HA overlay)
         run: |
           docker compose config --quiet
           docker compose -f docker-compose.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.ha.yml config --quiet
       - name: Validate nginx config
         # Upstream hosts only need to resolve; nginx -t doesn't connect.
         run: >
