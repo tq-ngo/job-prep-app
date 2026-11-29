@@ -1,0 +1,5 @@
+# Default X-Forwarded-Proto mapping when running without TRUSTED_PROXY_CIDRS
+# (overwritten at startup by /docker-entrypoint.d/25-tls-and-realip.sh).
+map $scheme $forwarded_proto {
+    default $scheme;
+}
