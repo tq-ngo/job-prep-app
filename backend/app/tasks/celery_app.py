@@ -1,7 +1,14 @@
+import logging
+
 from celery import Celery
 from celery.schedules import crontab
 from app.config import settings
 from app.tasks.runtime import DEFAULT_TASK_TIMEOUT, HARD_LIMIT_GRACE
+
+logger = logging.getLogger(__name__)
+
+CELERY_QUEUES = ("default", "scraping", "ai")
+BROKER_QUEUE_WARN_DEPTH = 500
 
 # Create Celery app
 # The first argument is the name of the current module (for task naming)
@@ -55,7 +62,11 @@ celery_app.conf.update(
     # task_reject_on_worker_lost is deliberately NOT enabled: a task killed
     # by its hard time limit counts as "worker lost", and requeueing it
     # would loop a hung crawl forever.
-    broker_transport_options={"visibility_timeout": 2 * 60 * 60},
+    broker_connection_retry_on_startup=True,
+    broker_transport_options={
+        "visibility_timeout": 2 * 60 * 60,
+        "health_check_interval": 30,
+    },
 
     # Hard backstop for every task. Each body is also bounded in-loop by
     # tasks/runtime.run_async (DEFAULT_TASK_TIMEOUT unless the task sets its
@@ -65,8 +76,11 @@ celery_app.conf.update(
     # see runtime.py for why it can't work under async_to_sync.
     task_time_limit=DEFAULT_TASK_TIMEOUT + HARD_LIMIT_GRACE,
 
-    # Keep results in Redis for 1 hour
-    result_expires=3600,
+    # Do not store results for internal/periodic tasks by default; user-polled
+    # crawl tasks (scrape_github, scrape_linkedin, crawl_news_site) opt in with
+    # ignore_result=False so they don't bloat redis-broker memory.
+    task_ignore_result=True,
+    result_expires=1800,
 
     beat_schedule={
         "scrape-github-hourly": {
@@ -116,3 +130,43 @@ celery_app.conf.update(
         },
     },
 )
+
+
+def check_broker_queue_depths(
+    redis_client=None,
+    warn_threshold: int = BROKER_QUEUE_WARN_DEPTH,
+) -> dict[str, int]:
+    """Return queue depths on the Celery broker and log a warning on backlog."""
+    import redis as sync_redis
+
+    owns_client = redis_client is None
+    client = redis_client or sync_redis.Redis.from_url(
+        settings.CELERY_BROKER_URL,
+        decode_responses=True,
+        socket_connect_timeout=1.0,
+        socket_timeout=1.0,
+    )
+    try:
+        with client.pipeline(transaction=False) as pipe:
+            for queue_name in CELERY_QUEUES:
+                pipe.llen(queue_name)
+            lengths = pipe.execute()
+        depths = dict(zip(CELERY_QUEUES, (int(n) for n in lengths)))
+        for queue_name, depth in depths.items():
+            if depth >= warn_threshold:
+                logger.warning(
+                    "Celery broker queue '%s' backlog is high (%d >= %d)",
+                    queue_name,
+                    depth,
+                    warn_threshold,
+                )
+        return depths
+    except Exception as exc:
+        logger.debug("Broker queue depth check skipped: %s", exc)
+        return {}
+    finally:
+        if owns_client:
+            try:
+                client.close()
+            except Exception:
+                pass

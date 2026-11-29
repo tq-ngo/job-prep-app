@@ -18,6 +18,9 @@ services:
   redis:
     profiles: ["local-data"]
 
+  redis-broker:
+    profiles: ["local-data"]
+
   redis-cache:
     profiles: ["local-data"]
 

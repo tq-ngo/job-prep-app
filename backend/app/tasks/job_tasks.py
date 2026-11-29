@@ -36,7 +36,7 @@ from app.scraping.jd_extractor import enrich_with_descriptions
 from app.scraping.parsers.github import parse_github_jobs
 from app.scraping.parsers.linkedin import LinkedInScraper
 from app.scraping.sponsorship import classify_sponsorship
-from app.tasks.celery_app import celery_app
+from app.tasks.celery_app import celery_app, check_broker_queue_depths
 from app.tasks.runtime import HARD_LIMIT_GRACE, run_async
 
 logger = logging.getLogger(__name__)
@@ -90,6 +90,7 @@ async def deactivate_unseen_github(
     bind=True,
     max_retries=3,
     queue="scraping",
+    ignore_result=False,
     time_limit=SCRAPE_TIMEOUT + HARD_LIMIT_GRACE,
 )
 def scrape_github(self):
@@ -165,6 +166,7 @@ async def _scrape_github(self, task_id: str = None):
     bind=True,
     max_retries=1,
     queue="scraping",
+    ignore_result=False,
     time_limit=SCRAPE_TIMEOUT + HARD_LIMIT_GRACE,
 )
 def scrape_linkedin(self, search_url: str):
@@ -424,6 +426,7 @@ async def _enrich_job_with_ai(self, job_id: str, claim: Optional[str] = None, ta
     queue="ai",
 )
 def process_raw_jobs_batch(self, batch_size: int = 10):
+    check_broker_queue_depths()
     return run_async(_process_raw_jobs_batch, self, batch_size, self.request.id)
 
 

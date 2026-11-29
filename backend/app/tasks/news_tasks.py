@@ -186,6 +186,7 @@ async def save_article_and_queue_summary(url: str, html: str, session):
 @celery_app.task(
     name="app.tasks.news_tasks.crawl_news_site",
     bind=True,
+    ignore_result=False,
     time_limit=NEWS_CRAWL_TIMEOUT + HARD_LIMIT_GRACE,
 )
 def crawl_news_site(self, url: str):

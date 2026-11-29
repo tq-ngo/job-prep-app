@@ -14,6 +14,8 @@ from app.core.url_guard import validate_crawl_url, UnsafeUrlError
         "metadata.google.internal",
         "postgres",
         "redis",
+        "redis-cache",
+        "redis-broker",
         "backend",
         "frontend",
         "nginx",

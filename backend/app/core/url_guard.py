@@ -31,7 +31,7 @@ _BLOCKED_HOSTNAMES = {
     "localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback",
     "metadata", "metadata.google.internal", "metadata.goog",
     # compose service names on the app network
-    "postgres", "redis", "redis-cache", "backend", "frontend", "nginx",
+    "postgres", "redis", "redis-cache", "redis-broker", "backend", "frontend", "nginx",
     "celery-worker", "celery-worker-scraping", "celery-worker-ai",
     "celery-beat", "celery-flower",
 }

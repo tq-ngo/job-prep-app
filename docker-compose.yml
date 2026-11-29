@@ -78,13 +78,39 @@ services:
     pids_limit: 128
     stop_grace_period: 15s
     networks: [data]
-    # Durable state & queue Redis: holds JWT denylist/family revocations, OAuth
-    # state, locks, SSE stream, and Celery broker/backend with noeviction.
+    # Durable auth & state Redis: holds JWT denylist/family revocations, OAuth
+    # state, locks, Gemini budgets, rate limits, and SSE streams with noeviction.
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
     command: ["sh", "-c", "exec /usr/bin/setpriv --reuid redis --regid redis --clear-groups redis-server --appendonly yes --maxmemory 192mb --maxmemory-policy noeviction --requirepass \"$$REDIS_PASSWORD\""]
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  redis-broker:
+    image: redis:7-alpine
+    restart: unless-stopped
+    logging: *logging
+    <<: *hardening
+    cap_add:
+      - SETGID
+      - SETUID
+    mem_limit: 320m
+    cpus: 0.5
+    pids_limit: 128
+    stop_grace_period: 15s
+    networks: [data]
+    # Dedicated Celery broker & result Redis isolated from auth/SSE state so a
+    # task backlog cannot OOM user sessions, token refreshes, or SSE streams.
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+    command: ["sh", "-c", "exec /usr/bin/setpriv --reuid redis --regid redis --clear-groups redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction --requirepass \"$$REDIS_PASSWORD\""]
+    volumes:
+      - redis_broker_data:/data
     healthcheck:
       test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 5s
@@ -131,8 +157,8 @@ services:
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
       REDIS_URL: ${REDIS_URL:?set REDIS_URL in .env}
       REDIS_CACHE_URL: ${REDIS_CACHE_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-cache:6379/0}
-      CELERY_BROKER_URL: ${CELERY_BROKER_URL:?set CELERY_BROKER_URL in .env}
-      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:?set CELERY_RESULT_BACKEND in .env}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-broker:6379/0}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-broker:6379/1}
     depends_on:
       postgres:
         condition: service_healthy
@@ -158,8 +184,8 @@ services:
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
       REDIS_URL: ${REDIS_URL:?set REDIS_URL in .env}
       REDIS_CACHE_URL: ${REDIS_CACHE_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-cache:6379/0}
-      CELERY_BROKER_URL: ${CELERY_BROKER_URL:?set CELERY_BROKER_URL in .env}
-      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:?set CELERY_RESULT_BACKEND in .env}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-broker:6379/0}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-broker:6379/1}
       SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY in .env}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost}
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost}
@@ -184,6 +210,8 @@ services:
         condition: service_healthy
       redis-cache:
         condition: service_healthy
+      redis-broker:
+        condition: service_healthy
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--timeout-graceful-shutdown", "25"]
 
   celery-worker-scraping:
@@ -204,8 +232,8 @@ services:
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
       REDIS_URL: ${REDIS_URL:?set REDIS_URL in .env}
       REDIS_CACHE_URL: ${REDIS_CACHE_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-cache:6379/0}
-      CELERY_BROKER_URL: ${CELERY_BROKER_URL:?set CELERY_BROKER_URL in .env}
-      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:?set CELERY_RESULT_BACKEND in .env}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-broker:6379/0}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-broker:6379/1}
       LINKEDIN_LI_AT: ${LINKEDIN_LI_AT:-}
       GEMINI_RATE_LIMIT: ${GEMINI_RATE_LIMIT:-2/m}
       GEMINI_REQUESTS_PER_MINUTE: ${GEMINI_REQUESTS_PER_MINUTE:-4}
@@ -217,6 +245,8 @@ services:
       redis:
         condition: service_healthy
       redis-cache:
+        condition: service_healthy
+      redis-broker:
         condition: service_healthy
     command: ["celery", "-A", "app.tasks.celery_app", "worker", "--loglevel=info", "--concurrency=3", "--max-tasks-per-child=100", "-Q", "scraping,default", "-n", "scraping@%h"]
     healthcheck:
@@ -244,8 +274,8 @@ services:
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
       REDIS_URL: ${REDIS_URL:?set REDIS_URL in .env}
       REDIS_CACHE_URL: ${REDIS_CACHE_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-cache:6379/0}
-      CELERY_BROKER_URL: ${CELERY_BROKER_URL:?set CELERY_BROKER_URL in .env}
-      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:?set CELERY_RESULT_BACKEND in .env}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-broker:6379/0}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-broker:6379/1}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-flash}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini-embedding-001}
@@ -259,6 +289,8 @@ services:
       redis:
         condition: service_healthy
       redis-cache:
+        condition: service_healthy
+      redis-broker:
         condition: service_healthy
     command: ["celery", "-A", "app.tasks.celery_app", "worker", "--loglevel=info", "--concurrency=2", "--max-tasks-per-child=100", "-Q", "ai", "-n", "ai@%h"]
     healthcheck:
@@ -286,8 +318,8 @@ services:
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
       REDIS_URL: ${REDIS_URL:?set REDIS_URL in .env}
       REDIS_CACHE_URL: ${REDIS_CACHE_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-cache:6379/0}
-      CELERY_BROKER_URL: ${CELERY_BROKER_URL:?set CELERY_BROKER_URL in .env}
-      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:?set CELERY_RESULT_BACKEND in .env}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-broker:6379/0}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-broker:6379/1}
       GEMINI_RATE_LIMIT: ${GEMINI_RATE_LIMIT:-2/m}
       GEMINI_REQUESTS_PER_MINUTE: ${GEMINI_REQUESTS_PER_MINUTE:-4}
     volumes:
@@ -295,6 +327,8 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+      redis-broker:
+        condition: service_healthy
       celery-worker-scraping:
         condition: service_healthy
       celery-worker-ai:
@@ -390,4 +424,5 @@ networks:
 volumes:
   postgres_data:
   redis_data:
+  redis_broker_data:
   celerybeat_data:

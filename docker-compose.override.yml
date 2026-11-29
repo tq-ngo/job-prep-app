@@ -12,6 +12,14 @@ services:
     ports:
       - "127.0.0.1:6379:6379"
 
+  redis-broker:
+    ports:
+      - "127.0.0.1:6380:6379"
+
+  redis-cache:
+    ports:
+      - "127.0.0.1:6381:6379"
+
   backend:
     read_only: false
     volumes:
@@ -57,13 +65,15 @@ services:
     pids_limit: 128
     networks: [data, edge]
     environment:
-      CELERY_BROKER_URL: ${CELERY_BROKER_URL:?set CELERY_BROKER_URL in .env}
-      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:?set CELERY_RESULT_BACKEND in .env}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-broker:6379/0}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis-broker:6379/1}
       FLOWER_BASIC_AUTH: ${FLOWER_BASIC_AUTH:?set FLOWER_BASIC_AUTH in .env (user:password)}
       FLOWER_PORT: "5555"
     command: ["celery", "flower"]
     ports:
       - "127.0.0.1:5555:5555"
     depends_on:
+      redis-broker:
+        condition: service_healthy
       celery-worker-scraping:
         condition: service_healthy
