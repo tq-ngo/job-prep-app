@@ -24,6 +24,7 @@ from app.core.logging_config import (
     task_name_var,
 )
 from app.core.metrics import flush_metrics_sync, record_celery_task_event
+from app.tasks.dlq import record_dlq_entry_sync
 from app.tasks.runtime import DEFAULT_TASK_TIMEOUT, HARD_LIMIT_GRACE
 
 logger = logging.getLogger(__name__)
@@ -273,6 +274,22 @@ def _on_task_failure(sender=None, task_id=None, exception=None, args=None, kwarg
         return
     t_name = getattr(sender, "name", None) or "unknown"
     record_celery_task_event(t_name, "failed")
+    queue = None
+    if sender is not None:
+        queue = getattr(sender, "queue", None)
+        if not queue:
+            req = getattr(sender, "request", None)
+            delivery = getattr(req, "delivery_info", None) if req else None
+            if isinstance(delivery, dict):
+                queue = delivery.get("routing_key")
+    record_dlq_entry_sync(
+        task_id=task_id,
+        task_name=t_name,
+        queue=queue,
+        args=args,
+        kwargs=kwargs,
+        exception=exception,
+    )
 
 
 @task_postrun.connect

@@ -11,15 +11,14 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.core.database import AsyncSessionLocal, assert_schema_current, engine, get_session
-from app.core.locks import acquire_lock
+from app.core.database import assert_schema_current, engine, get_session
 from app.core.logging_config import configure_logging, init_sentry
 from app.core.observability import ObservabilityMiddleware, metrics_flush_loop, metrics_router
 from app.core.rate_limit import limiter
 from app.ai.gemini_client import verify_model
 from app.api.v1 import jobs, news, search, auth, tasks, sse, stats
 from app.core import redis as core_redis
-from app.core.redis import close_redis_pool, get_redis_pool
+from app.core.redis import close_redis_pool
 
 configure_logging()
 init_sentry()
@@ -36,43 +35,11 @@ async def _json_rate_limit_handler(request: Request, exc: RateLimitExceeded) -> 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """FastAPI lifespan: startup verification/bootstrap and graceful shutdown."""
+    """FastAPI lifespan: startup verification and graceful shutdown."""
     logger.info("Starting Job Prep Platform...")
 
     await assert_schema_current()
     await verify_model()
-
-    # Automatically bootstrap initial postings and today's Google top news if empty,
-    # guarded by Redis NX locks so concurrent replicas only enqueue once.
-    try:
-        from app.core.datetime_utils import utc_today_start
-        from app.models.job import Job
-        from app.models.news import NewsArticle
-        from sqlmodel import select, func
-
-        async with AsyncSessionLocal() as session:
-            job_count = await session.scalar(select(func.count(Job.id)))
-            today_news_count = await session.scalar(
-                select(func.count(NewsArticle.id)).where(
-                    NewsArticle.scraped_at >= utc_today_start()
-                )
-            )
-        if job_count == 0:
-            redis = await get_redis_pool()
-            if await acquire_lock(redis, "bootstrap:initial_github_scrape", 300):
-                logger.info("Jobs table is empty; enqueuing initial GitHub scrape bootstrap...")
-                from app.tasks.job_tasks import scrape_github
-
-                await asyncio.to_thread(scrape_github.delay)
-        if today_news_count == 0:
-            redis = await get_redis_pool()
-            if await acquire_lock(redis, "bootstrap:daily_google_news", 300):
-                logger.info("No news for today; enqueuing daily Google News bootstrap...")
-                from app.tasks.news_tasks import scrape_google_news
-
-                await asyncio.to_thread(scrape_google_news.delay)
-    except Exception as exc:
-        logger.warning("Could not check or enqueue startup scrape bootstrap: %s", exc)
 
     logger.info("Startup complete")
     flush_task = asyncio.create_task(metrics_flush_loop(), name="metrics-flush-loop")

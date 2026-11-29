@@ -5,9 +5,10 @@ import logging
 import uuid
 from typing import List, Literal, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response
+from pydantic import BaseModel, Field
 from redis.exceptions import RedisError
-from sqlalchemy import Text, and_, case, inspect as sa_inspect, or_, type_coerce
+from sqlalchemy import Text, and_, case, inspect as sa_inspect, or_, type_coerce, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -29,7 +30,7 @@ from app.models.users import User
 from app.schemas.job import JobListItem, JobListResponse, JobRead
 from app.scraping.db_sync import JOBS_COUNT_VERSION_KEY
 from app.scraping.sponsorship import classify_sponsorship
-from app.tasks.job_tasks import scrape_github, scrape_linkedin
+from app.tasks.job_tasks import process_raw_jobs_batch, scrape_github, scrape_linkedin
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -529,6 +530,112 @@ async def trigger_scrape(
     await guard.complete(body=body, location=status_url)
     response.headers["Location"] = status_url
     return body
+
+
+class FailedJobsRetryRequest(BaseModel):
+    job_ids: Optional[List[uuid.UUID]] = Field(default=None, max_length=100)
+    limit: int = Field(default=50, ge=1, le=200)
+    enqueue: bool = True
+
+
+@router.get("/failed", response_model=JobListResponse)
+@limiter.limit("60/minute")
+async def list_failed_jobs(
+    request: Request,
+    response: Response,
+    page: int = Query(default=1, ge=1, le=100),
+    page_size: int = Query(default=30, ge=1, le=100),
+    source: Optional[Literal["github", "linkedin"]] = Query(default=None),
+    active_only: bool = Query(default=True),
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(require_admin),
+):
+    """List jobs whose AI enrichment entered `scrape_status='failed'` (admin only)."""
+    response.headers["Cache-Control"] = "private, no-store"
+    filters = [Job.scrape_status == "failed"]
+    if active_only:
+        filters.append(Job.is_active == True)  # noqa: E712
+    if source:
+        filters.append(Job.source == source)
+
+    total = (await session.execute(select(func.count(Job.id)).where(*filters))).scalar_one()
+    pages = (total + page_size - 1) // page_size if total > 0 else 1
+    offset = (page - 1) * page_size
+    if offset >= total:
+        return JobListResponse(items=[], total=total, page=page, page_size=page_size, pages=pages)
+
+    stmt = (
+        select(Job)
+        .options(defer(Job.embedding), defer(Job.description))
+        .where(*filters)
+        .order_by(Job.scraped_at.desc(), Job.id)
+        .offset(offset)
+        .limit(page_size)
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    return JobListResponse(
+        items=[to_job_list_item(j) for j in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
+        pages=pages,
+    )
+
+
+@router.post("/failed/retry")
+@limiter.limit("20/minute")
+async def retry_failed_jobs(
+    request: Request,
+    response: Response,
+    payload: FailedJobsRetryRequest = Body(default_factory=FailedJobsRetryRequest),
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(require_admin),
+    _: None = Depends(require_csrf),
+):
+    """Move failed jobs back to `raw` and optionally enqueue a batch enrichment run."""
+    filters = [Job.scrape_status == "failed", Job.is_active == True]  # noqa: E712
+    if payload.job_ids:
+        filters.append(Job.id.in_(payload.job_ids))
+
+    candidate_ids = (
+        await session.execute(
+            select(Job.id)
+            .where(*filters)
+            .order_by(Job.scraped_at.desc(), Job.id)
+            .limit(payload.limit)
+        )
+    ).scalars().all()
+
+    if not candidate_ids:
+        return {"requeued": 0, "job_ids": [], "task_id": None, "status_url": None}
+
+    updated_ids = (
+        await session.execute(
+            update(Job)
+            .where(Job.id.in_(candidate_ids), Job.scrape_status == "failed")
+            .values(scrape_status="raw", queued_at=None)
+            .returning(Job.id)
+        )
+    ).scalars().all()
+    await session.commit()
+
+    task_id = None
+    status_url = None
+    if updated_ids and payload.enqueue:
+        batch_size = min(max(len(updated_ids), 1), 100)
+        task = await asyncio.to_thread(process_raw_jobs_batch.delay, batch_size)
+        await record_task_owner([task.id], current_user.id)
+        task_id = task.id
+        status_url = f"/api/v1/tasks/{task.id}"
+        response.status_code = 202
+        response.headers["Location"] = status_url
+
+    return {
+        "requeued": len(updated_ids),
+        "job_ids": [str(jid) for jid in updated_ids],
+        "task_id": task_id,
+        "status_url": status_url,
+    }
 
 
 @router.get("/{job_id}", response_model=JobRead)

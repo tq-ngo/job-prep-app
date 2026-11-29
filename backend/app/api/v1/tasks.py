@@ -1,18 +1,47 @@
 import asyncio
 from typing import Any, List, Optional
+import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.auth import get_current_user
+from app.api.v1.auth import get_current_user, require_admin, require_csrf
+from app.core.database import get_session
+from app.core.datetime_utils import utc_now
 from app.core.rate_limit import limiter
-from app.core.task_owner import owns_all
+from app.core import redis as core_redis
+from app.core.task_owner import owns_all, record_task_owner
+from app.core.url_guard import UnsafeUrlError, validate_crawl_url
+from app.models.job import Job
 from app.models.users import User
 from app.tasks.celery_app import celery_app
+from app.tasks.dlq import RETRYABLE_TASKS, get_dlq_entry, list_dlq_entries, remove_dlq_entry
 
 router = APIRouter()
 
 MAX_TASK_IDS = 10
+
+
+class DLQEntryRead(BaseModel):
+    entry_id: str
+    task_id: str
+    task_name: str
+    queue: str
+    args: List[Any] = []
+    kwargs: dict = {}
+    error_type: str
+    error_message: str
+    request_id: Optional[str] = None
+    failed_at: str
+
+
+class DLQListResponse(BaseModel):
+    items: List[DLQEntryRead]
+    total: int
+    limit: int
+    offset: int
 
 
 class TaskStatusResponse(BaseModel):
@@ -21,6 +50,128 @@ class TaskStatusResponse(BaseModel):
     result: Optional[Any] = None
     error: Optional[str] = None
     meta: Optional[Any] = None
+
+
+@router.get("/dlq", response_model=DLQListResponse)
+@limiter.limit("60/minute")
+async def list_dead_letter_tasks(
+    request: Request,
+    response: Response,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=500),
+    current_user: User = Depends(require_admin),
+):
+    """List durable dead-lettered Celery task failures (admin only)."""
+    response.headers["Cache-Control"] = "private, no-store"
+    redis = await core_redis.get_redis_pool()
+    entries, total = await list_dlq_entries(redis, limit=limit, offset=offset)
+    return DLQListResponse(
+        items=[DLQEntryRead(**entry) for entry in entries],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post("/dlq/{entry_id}/retry", status_code=202)
+@limiter.limit("30/minute")
+async def retry_dead_letter_task(
+    request: Request,
+    response: Response,
+    entry_id: str,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(require_admin),
+    _: None = Depends(require_csrf),
+):
+    """Re-enqueue a dead-lettered Celery task after allowlist and SSRF validation."""
+    redis = await core_redis.get_redis_pool()
+    found = await get_dlq_entry(redis, entry_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="Dead-letter entry not found")
+    raw_json, entry = found
+
+    task_name = entry.get("task_name", "")
+    if task_name not in RETRYABLE_TASKS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Task {task_name!r} is not eligible for retry",
+        )
+
+    args = list(entry.get("args") or [])
+    kwargs = dict(entry.get("kwargs") or {})
+
+    if task_name in ("app.tasks.news_tasks.crawl_news_site", "app.tasks.job_tasks.scrape_linkedin"):
+        target_url = args[0] if args else kwargs.get("url") or kwargs.get("search_url")
+        if not isinstance(target_url, str) or not target_url.strip():
+            raise HTTPException(status_code=422, detail="Dead-letter entry is missing target URL")
+        try:
+            safe_url = await asyncio.to_thread(validate_crawl_url, target_url)
+        except UnsafeUrlError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if args:
+            args[0] = safe_url
+        elif "url" in kwargs:
+            kwargs["url"] = safe_url
+        else:
+            kwargs["search_url"] = safe_url
+    elif task_name == "app.tasks.job_tasks.enrich_job_with_ai":
+        raw_jid = args[0] if args else kwargs.get("job_id")
+        try:
+            jid = uuid.UUID(str(raw_jid))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="Dead-letter entry has invalid job_id")
+        now = utc_now()
+        claim_res = await session.execute(
+            update(Job)
+            .where(Job.id == jid, Job.scrape_status.in_(("raw", "failed")))
+            .values(scrape_status="queued", queued_at=now)
+            .returning(Job.id)
+        )
+        if claim_res.scalar_one_or_none() is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Job is not in a retryable ('raw' or 'failed') state",
+            )
+        await session.commit()
+        args = [str(jid), now.isoformat()]
+        kwargs = {}
+
+    task = await asyncio.to_thread(
+        celery_app.send_task,
+        task_name,
+        args=args,
+        kwargs=kwargs,
+    )
+    await record_task_owner([task.id], current_user.id)
+    await remove_dlq_entry(redis, raw_json)
+
+    status_url = f"/api/v1/tasks/{task.id}"
+    response.headers["Location"] = status_url
+    return {
+        "status": "accepted",
+        "entry_id": entry_id,
+        "task_id": task.id,
+        "task_name": task_name,
+        "status_url": status_url,
+    }
+
+
+@router.delete("/dlq/{entry_id}")
+@limiter.limit("60/minute")
+async def delete_dead_letter_task(
+    request: Request,
+    entry_id: str,
+    current_user: User = Depends(require_admin),
+    _: None = Depends(require_csrf),
+):
+    """Acknowledge and remove a dead-letter entry without retrying."""
+    redis = await core_redis.get_redis_pool()
+    found = await get_dlq_entry(redis, entry_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="Dead-letter entry not found")
+    raw_json, _ = found
+    await remove_dlq_entry(redis, raw_json)
+    return {"status": "deleted", "entry_id": entry_id}
 
 
 @router.get("/{task_id}", response_model=TaskStatusResponse)
