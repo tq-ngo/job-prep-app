@@ -49,7 +49,6 @@ _SSE_WORKERS_KEY = "metrics:sse:workers"
 
 _SSE_STALE_SECONDS = 90.0
 METRICS_FLUSH_INTERVAL_SECONDS = 5.0
-_METRICS_FLUSH_INTERVAL_SECONDS = METRICS_FLUSH_INTERVAL_SECONDS
 _WORKER_INSTANCE_ID = f"{socket.gethostname()}:{os.getpid()}"
 
 _lock = threading.Lock()
@@ -299,7 +298,7 @@ async def _default_open_breakers(redis) -> int:
 
 
 async def _default_dlq_depth(redis) -> int:
-    from app.core.task_ops import get_dlq_depth
+    from app.tasks.dlq import get_dlq_depth
 
     return await get_dlq_depth(redis)
 

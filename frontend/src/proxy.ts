@@ -21,11 +21,14 @@ const AUDIENCE = 'job-prep-app:api'
 // expire milliseconds later before (app)/layout.tsx calls /api/v1/auth/me.
 const EXPIRY_BUFFER_SECONDS = 5
 
-import { CSRF_COOKIE_NAME, RESUME_GUARD_COOKIE_NAME } from '@/lib/auth-cookies'
+import {
+  ACCESS_COOKIE_NAME,
+  AUTH_RESUME_PATH,
+  CSRF_COOKIE_NAME,
+  RESUME_GUARD_COOKIE_NAME,
+} from '@/lib/auth-cookies'
 
-const RESUME_GUARD_COOKIE = RESUME_GUARD_COOKIE_NAME
 const RESUME_GUARD_SECONDS = 15
-const SESSION_HINT_COOKIE = CSRF_COOKIE_NAME
 
 export const SESSION_INVALID_REASON = 'session_invalid'
 export const PATHNAME_HEADER = 'x-app-pathname'
@@ -148,7 +151,7 @@ function decodeJson(segment: string): Record<string, unknown> {
 }
 
 async function hasValidSession(request: NextRequest): Promise<boolean> {
-  const token = request.cookies.get('access_token')?.value
+  const token = request.cookies.get(ACCESS_COOKIE_NAME)?.value
   if (!token) return false
 
   try {
@@ -220,7 +223,7 @@ function redirectToLogin(request: NextRequest, next: string) {
   url.pathname = '/login'
   url.search = `?next=${encodeURIComponent(next)}`
   const res = setNoStore(NextResponse.redirect(url))
-  deleteCookieWithScope(res, RESUME_GUARD_COOKIE)
+  deleteCookieWithScope(res, RESUME_GUARD_COOKIE_NAME)
   return res
 }
 
@@ -242,18 +245,18 @@ export async function proxy(request: NextRequest) {
     }
 
     const next = cleanNextPath(pathname, search)
-    const mayHaveRefresh = request.cookies.has(SESSION_HINT_COOKIE)
-    const alreadyTried = request.cookies.has(RESUME_GUARD_COOKIE)
+    const mayHaveRefresh = request.cookies.has(CSRF_COOKIE_NAME)
+    const alreadyTried = request.cookies.has(RESUME_GUARD_COOKIE_NAME)
     if (!mayHaveRefresh || alreadyTried) {
       return redirectToLogin(request, next)
     }
 
     const url = request.nextUrl.clone()
-    url.pathname = '/api/v1/auth/resume'
+    url.pathname = AUTH_RESUME_PATH
     url.search = `?next=${encodeURIComponent(next)}`
     const res = setNoStore(NextResponse.redirect(url))
     const domain = cookieDomain()
-    res.cookies.set(RESUME_GUARD_COOKIE, '1', {
+    res.cookies.set(RESUME_GUARD_COOKIE_NAME, '1', {
       maxAge: RESUME_GUARD_SECONDS,
       httpOnly: true,
       secure: isSecureRequest(request),
@@ -269,8 +272,8 @@ export async function proxy(request: NextRequest) {
       const sanitizedHeaders = new Headers(request.headers)
       sanitizedHeaders.delete(PATHNAME_HEADER)
       const res = setNoStore(NextResponse.next({ request: { headers: sanitizedHeaders } }))
-      deleteCookieWithScope(res, 'access_token')
-      deleteCookieWithScope(res, RESUME_GUARD_COOKIE)
+      deleteCookieWithScope(res, ACCESS_COOKIE_NAME)
+      deleteCookieWithScope(res, RESUME_GUARD_COOKIE_NAME)
       return res
     }
     const url = request.nextUrl.clone()
@@ -288,8 +291,8 @@ export async function proxy(request: NextRequest) {
   }
 
   const res = NextResponse.next({ request: { headers: forwardedHeaders } })
-  if (hasSession && request.cookies.has(RESUME_GUARD_COOKIE)) {
-    deleteCookieWithScope(res, RESUME_GUARD_COOKIE)
+  if (hasSession && request.cookies.has(RESUME_GUARD_COOKIE_NAME)) {
+    deleteCookieWithScope(res, RESUME_GUARD_COOKIE_NAME)
   }
   return res
 }

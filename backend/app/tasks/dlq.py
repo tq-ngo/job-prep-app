@@ -152,3 +152,8 @@ async def remove_dlq_entry(redis, raw_json: str) -> bool:
     """Remove a specific DLQ entry by its exact serialized payload."""
     removed = await redis.lrem(DLQ_LIST_KEY, 1, raw_json)
     return bool(removed)
+
+
+async def get_dlq_depth(redis) -> int:
+    """Return the current number of entries in the Celery dead-letter list."""
+    return int(await redis.llen(DLQ_LIST_KEY))

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { tasksApi } from "@/lib/api";
 import { apiErrorMessage, errorStatus } from "@/lib/errors";
@@ -36,6 +36,11 @@ export function useNewsScrape<TArg>(
   const [taskId, setTaskId] = useState<string | null>(null);
   const [progress, setProgress] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const getStatusRef = useRef(getStatus);
+
+  useEffect(() => {
+    getStatusRef.current = getStatus;
+  }, [getStatus]);
 
   useEffect(() => {
     if (!taskId) return;
@@ -67,7 +72,7 @@ export function useNewsScrape<TArg>(
       }
 
       try {
-        const result = await getStatus(taskId!);
+        const result = await getStatusRef.current(taskId!);
         if (cancelled) return;
         networkErrors = 0;
 
@@ -114,7 +119,7 @@ export function useNewsScrape<TArg>(
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [taskId, failureMessage, queuedMessage, getStatus, queryClient]);
+  }, [taskId, failureMessage, queuedMessage, queryClient]);
 
   const mutation = useMutation({
     mutationFn: start,

@@ -19,7 +19,7 @@ from app.core.enrichment_claim import JOB_CLAIMS, NEWS_CLAIMS
 from app.core.http_hygiene import IdempotencyGuard
 from app.core.redis import get_redis_pool
 from app.core.url_guard import UnsafeUrlError, validate_crawl_url
-from app.tasks.dlq import DLQ_LIST_KEY, get_dlq_entry, remove_dlq_entry
+from app.tasks.dlq import get_dlq_entry, remove_dlq_entry
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +49,11 @@ _URL_TAKING_TASKS = frozenset(
         "app.tasks.job_tasks.scrape_linkedin",
     }
 )
+
+_CLAIM_TASKS = {
+    "app.tasks.job_tasks.enrich_job_with_ai": ("job_id", JOB_CLAIMS, "Job"),
+    "app.tasks.news_tasks.summarize_article": ("article_id", NEWS_CLAIMS, "Article"),
+}
 
 # ── Task ownership ───────────────────────────────────────────────────────
 
@@ -207,29 +212,18 @@ async def replay_dlq_entry(
         else:
             kwargs["search_url"] = safe_url
         task = await _send(args, kwargs)
-    elif task_name == "app.tasks.job_tasks.enrich_job_with_ai":
-        raw_jid = args[0] if args else kwargs.get("job_id")
+    elif task_name in _CLAIM_TASKS:
+        kwarg_key, claim_store, label = _CLAIM_TASKS[task_name]
+        raw_id = args[0] if args else kwargs.get(kwarg_key)
         try:
-            jid = uuid.UUID(str(raw_jid))
+            row_id = uuid.UUID(str(raw_id))
         except (TypeError, ValueError):
-            raise TaskOpsError(422, "Dead-letter entry has invalid job_id")
-        dispatched = await JOB_CLAIMS.claim_and_dispatch(
-            session, jid, lambda rid, claim_iso: _send([str(rid), claim_iso], {})
+            raise TaskOpsError(422, f"Dead-letter entry has invalid {kwarg_key}")
+        dispatched = await claim_store.claim_and_dispatch(
+            session, row_id, lambda rid, claim_iso: _send([str(rid), claim_iso], {})
         )
         if dispatched is None:
-            raise TaskOpsError(409, "Job is not in a retryable ('raw' or 'failed') state")
-        _, task = dispatched
-    elif task_name == "app.tasks.news_tasks.summarize_article":
-        raw_aid = args[0] if args else kwargs.get("article_id")
-        try:
-            aid = uuid.UUID(str(raw_aid))
-        except (TypeError, ValueError):
-            raise TaskOpsError(422, "Dead-letter entry has invalid article_id")
-        dispatched = await NEWS_CLAIMS.claim_and_dispatch(
-            session, aid, lambda rid, claim_iso: _send([str(rid), claim_iso], {})
-        )
-        if dispatched is None:
-            raise TaskOpsError(409, "Article is not in a retryable ('raw' or 'failed') state")
+            raise TaskOpsError(409, f"{label} is not in a retryable ('raw' or 'failed') state")
         _, task = dispatched
     else:
         task = await _send(args, kwargs)
@@ -345,11 +339,6 @@ def aggregate_task_status(
 
 
 # ── Diagnostic readouts (owned here, consumed by observability) ──────────
-
-
-async def get_dlq_depth(redis) -> int:
-    """Return the current number of entries in the Celery dead-letter list."""
-    return int(await redis.llen(DLQ_LIST_KEY))
 
 
 async def get_broker_queue_depths_async(broker_url: Optional[str] = None) -> Dict[str, int]:
