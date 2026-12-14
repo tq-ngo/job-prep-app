@@ -1,10 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useRef } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Newspaper } from "lucide-react";
-import { newsApi, type NewsArticle, type NewsEvent } from "@/lib/api";
-import { useNewsAlerts } from "@/hooks/useNewsAlerts";
+import type { NewsArticle } from "@/lib/api";
+import { useLiveNewsFeed } from "@/hooks/useNews";
 import Alert from "@/components/ui/Alert";
 import { Button } from "@/components/ui/Button";
 import Card from "@/components/ui/Card";
@@ -14,117 +12,11 @@ import Skeleton, { SkeletonGroup } from "@/components/ui/Skeleton";
 import AddArticleForm from "@/components/news/AddArticleForm";
 import ArticleCard from "@/components/news/ArticleCard";
 
-const STALE_PENDING_AGE_MS = 5 * 60_000;
-
-function isSummaryPending(article: NewsArticle): boolean {
-  return !article.enriched_at && article.summary_status !== "failed";
-}
-
 export default function NewsFeed({ initialData, initialDataUpdatedAt }: { initialData?: NewsArticle[]; initialDataUpdatedAt?: number }) {
-  const queryClient = useQueryClient();
-  const sseConnectedRef = useRef(false);
-  const invalidateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const scheduleInvalidate = useCallback(() => {
-    if (invalidateTimerRef.current) clearTimeout(invalidateTimerRef.current);
-    invalidateTimerRef.current = setTimeout(() => {
-      queryClient.invalidateQueries({ queryKey: ["news"] });
-    }, 300);
-  }, [queryClient]);
-
-  const { data: articles, isLoading, isError, refetch } = useQuery({
-    queryKey: ["news"],
-    queryFn: newsApi.list,
-    // Seeded by the server render, so the first paint already has today's articles.
+  const { articles, count, isLoading, isError, refetch, sseConnected } = useLiveNewsFeed({
     initialData,
     initialDataUpdatedAt,
-    staleTime: 60_000,
-    // Poll while articles wait on summarization, backing off once stale or when SSE is connected.
-    refetchInterval: (query) => {
-      const pending = query.state.data?.filter(isSummaryPending) ?? [];
-      if (pending.length === 0) return false;
-      const now = Date.now();
-      const hasFreshPending = pending.some((article) => {
-        const scraped = Date.parse(article.scraped_at);
-        return Number.isNaN(scraped) || now - scraped < STALE_PENDING_AGE_MS;
-      });
-      if (!hasFreshPending) return 60_000;
-      return sseConnectedRef.current ? 15_000 : 5_000;
-    },
   });
-
-  const { connected: sseConnected } = useNewsAlerts({
-    onEvent: useCallback(
-      (event: NewsEvent) => {
-        if (event.kind === "pruned") {
-          queryClient.invalidateQueries({ queryKey: ["news"] });
-          return;
-        }
-        if (
-          event.id &&
-          (event.kind === "created" || event.kind === "summarized" || event.kind === "failed")
-        ) {
-          let sawExisting = false;
-          queryClient.setQueryData<NewsArticle[]>(["news"], (old) => {
-            if (!old) return old;
-            const existing = old.find((a) => a.id === event.id);
-            if (existing) {
-              sawExisting = true;
-              return old.map((a) =>
-                a.id === event.id
-                  ? {
-                      ...a,
-                      ...(event.title !== undefined ? { title: event.title } : {}),
-                      ...(event.url !== undefined ? { url: event.url } : {}),
-                      ...(event.source_domain !== undefined ? { source_domain: event.source_domain } : {}),
-                      ...(event.published_at !== undefined ? { published_at: event.published_at } : {}),
-                      ...(event.scraped_at ? { scraped_at: event.scraped_at } : {}),
-                      ...(event.summary !== undefined ? { summary: event.summary } : {}),
-                      ...(event.categories !== undefined ? { categories: event.categories } : {}),
-                      ...(event.tags !== undefined ? { tags: event.tags } : {}),
-                      ...(event.enriched_at !== undefined ? { enriched_at: event.enriched_at } : {}),
-                      summary_status:
-                        event.summary_status ??
-                        (event.kind === "failed" ? "failed" : a.summary_status),
-                    }
-                  : a,
-              );
-            }
-            const incoming: NewsArticle = {
-              id: event.id!,
-              title: event.title ?? null,
-              url: event.url ?? "",
-              source_domain: event.source_domain ?? "",
-              published_at: event.published_at ?? null,
-              scraped_at: event.scraped_at ?? new Date().toISOString(),
-              summary: event.summary ?? null,
-              categories: event.categories ?? null,
-              tags: event.tags ?? null,
-              enriched_at: event.enriched_at ?? null,
-              summary_status: event.summary_status ?? (event.kind === "failed" ? "failed" : "raw"),
-            };
-            return [incoming, ...old];
-          });
-          if (event.kind === "created" || !sawExisting) {
-            scheduleInvalidate();
-          }
-        }
-      },
-      [queryClient, scheduleInvalidate],
-    ),
-  });
-
-  useEffect(() => {
-    sseConnectedRef.current = sseConnected;
-  }, [sseConnected]);
-
-  useEffect(() => {
-    return () => {
-      if (invalidateTimerRef.current) clearTimeout(invalidateTimerRef.current);
-    };
-  }, []);
-
-  const count = articles?.length ?? 0;
 
   return (
     <div className="bg-surface text-on-surface font-sans pt-6 pb-16">

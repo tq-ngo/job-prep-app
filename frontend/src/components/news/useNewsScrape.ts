@@ -1,44 +1,120 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { apiErrorMessage } from "@/lib/errors";
-import { useScrapePolling } from "@/hooks/useScrapePolling";
+import { tasksApi } from "@/lib/api";
+import { apiErrorMessage, errorStatus } from "@/lib/errors";
+import { NEWS_QUERY_KEY } from "@/hooks/useNews";
 
-interface Options {
+export type TaskStatus = Awaited<ReturnType<typeof tasksApi.getStatus>>;
+
+const POLL_INTERVAL_MS = 2000;
+/** Scrapes are capped at 30 min server-side, but nobody watches a spinner that long. */
+export const POLL_TIMEOUT_MS = 10 * 60 * 1000;
+/** Consecutive network failures tolerated before giving up (a blip shouldn't). */
+const MAX_NETWORK_ERRORS = 3;
+
+export interface NewsScrapeOptions {
   /** Status shown once the task is queued, until it reports progress. */
   queuedMessage: string;
   /** Prefix for a failure, e.g. "Couldn't analyze that article." */
   failureMessage: string;
+  /** Injectable task-status adapter (defaults to `tasksApi.getStatus`). */
+  getStatus?: (taskId: string) => Promise<TaskStatus>;
 }
 
 /**
- * One news scrape: start it, follow its task, refresh the feed when it's
- * done. Each caller gets its own state. The page used to share one status
- * line between the URL analyzer and the LinkedIn refresh, so either
- * finishing cleared the other's message.
+ * Deep news scrape module: submits a crawl URL, polls its Celery task until
+ * completion (handling progress, soft failures, 4xx fail-fast, transient
+ * network blips, and timeouts), and invalidates the news feed cache when done.
  */
-export function useNewsScrape<TArg>(start: (arg: TArg) => Promise<{ task_id?: string }>, { queuedMessage, failureMessage }: Options) {
+export function useNewsScrape<TArg>(
+  start: (arg: TArg) => Promise<{ task_id?: string }>,
+  { queuedMessage, failureMessage, getStatus = tasksApi.getStatus }: NewsScrapeOptions,
+) {
   const queryClient = useQueryClient();
   const [taskId, setTaskId] = useState<string | null>(null);
   const [progress, setProgress] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const finish = () => {
-    setTaskId(null);
-    setProgress(null);
-    queryClient.invalidateQueries({ queryKey: ["news"] });
-  };
+  useEffect(() => {
+    if (!taskId) return;
 
-  useScrapePolling(taskId, {
-    onSuccess: finish,
-    onProgress: (_, message) => setProgress(message || queuedMessage),
-    onError: (message) => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let networkErrors = 0;
+    const deadline = Date.now() + POLL_TIMEOUT_MS;
+
+    const fail = (detail: string) => {
+      if (cancelled) return;
       setTaskId(null);
       setProgress(null);
-      setError(`${failureMessage} ${message}`);
-    },
-  });
+      setError(`${failureMessage} ${detail}`);
+    };
+
+    const succeed = () => {
+      if (cancelled) return;
+      setTaskId(null);
+      setProgress(null);
+      queryClient.invalidateQueries({ queryKey: NEWS_QUERY_KEY });
+    };
+
+    async function poll() {
+      if (cancelled) return;
+      if (Date.now() > deadline) {
+        fail("This is taking longer than expected. It may still finish in the background; check back later.");
+        return;
+      }
+
+      try {
+        const result = await getStatus(taskId!);
+        if (cancelled) return;
+        networkErrors = 0;
+
+        if (result.status === "SUCCESS") {
+          const payload = result.result as { status?: string; error?: string; message?: string } | null;
+          if (payload && typeof payload === "object" && (payload.status === "failed" || payload.status === "error")) {
+            const detail = payload.error || payload.message || "Unknown error";
+            fail(`The task failed: ${detail}`);
+            return;
+          }
+          succeed();
+          return;
+        }
+        if (result.status === "PARTIAL_FAILURE") {
+          fail(result.error ? `The task partially failed: ${result.error}` : "Some items could not be processed.");
+          return;
+        }
+        if (result.status === "FAILURE" || result.status === "REVOKED") {
+          fail(result.error ? `The task failed: ${result.error}` : "The task failed.");
+          return;
+        }
+        if (result.status === "PROGRESS" && result.meta) {
+          setProgress(result.meta.message || queuedMessage);
+        }
+      } catch (err) {
+        if (cancelled) return;
+        const status = errorStatus(err);
+        if (status !== undefined && status < 500 && status !== 429) {
+          fail("Couldn't check the task's progress.");
+          return;
+        }
+        if (++networkErrors >= MAX_NETWORK_ERRORS) {
+          fail("Lost contact with the server while checking progress. The task may still finish; refresh later.");
+          return;
+        }
+      }
+
+      if (!cancelled) timer = setTimeout(poll, POLL_INTERVAL_MS);
+    }
+
+    poll();
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [taskId, failureMessage, queuedMessage, getStatus, queryClient]);
 
   const mutation = useMutation({
     mutationFn: start,
@@ -48,17 +124,17 @@ export function useNewsScrape<TArg>(start: (arg: TArg) => Promise<{ task_id?: st
         setTaskId(data.task_id);
         setProgress(queuedMessage);
       } else {
-        finish();
+        setTaskId(null);
+        setProgress(null);
+        queryClient.invalidateQueries({ queryKey: NEWS_QUERY_KEY });
       }
     },
-    // e.g. a 400 from the SSRF guard, whose detail says why the URL was refused.
     onError: (err) => setError(apiErrorMessage(err, { fallback: `${failureMessage} Try again in a moment.` })),
   });
 
   return {
     run: mutation.mutateAsync,
     busy: mutation.isPending || !!taskId,
-    /** What the task is doing now, while busy. */
     progress: mutation.isPending ? null : progress,
     error,
     dismissError: () => setError(null),

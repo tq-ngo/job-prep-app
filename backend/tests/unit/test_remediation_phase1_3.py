@@ -22,7 +22,7 @@ from app.ai.skill_extractor import JobAttributes
 from app.config import Settings, settings
 from app.core.google_oauth import OAuthError, exchange_code
 from app.core.security import create_access_token, new_token_family
-from app.core.task_owner import record_task_owner
+from app.core.task_ops import record_task_owner
 from app.core.url_guard import UnsafeUrlError, resolve_crawl_target
 from app.scraping.db_sync import (
     JOBS_COUNT_VERSION_KEY,

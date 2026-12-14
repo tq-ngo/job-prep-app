@@ -28,11 +28,7 @@ from app.core.metrics import sse_stream_closed, sse_stream_opened
 from app.core.rate_limit import limiter
 from app.core.redis import create_sse_redis, get_redis_pool
 from app.core.security import TOKEN_TYPE_ACCESS, TokenError, decode_token
-from app.core.user_cache import (
-    check_revocation_and_get_profile,
-    invalidate_user_profile,
-    set_cached_user_profile,
-)
+from app.core.session_auth import SessionAuthError, verify_access_session
 from app.models.users import User
 
 logger = logging.getLogger(__name__)
@@ -204,31 +200,6 @@ async def close_sse_hubs() -> None:
     await asyncio.gather(_jobs_hub.close(), _news_hub.close(), return_exceptions=True)
 
 
-def _authorize(raw_token: Optional[str]) -> dict:
-    if not raw_token:
-        raise HTTPException(status_code=401, detail="Authentication required")
-    try:
-        return decode_token(raw_token, TOKEN_TYPE_ACCESS)
-    except TokenError:
-        raise HTTPException(status_code=401, detail="Invalid or expired token")
-
-
-async def _is_active_user(
-    session: AsyncSession, email: str, expected_version: Optional[int] = None
-) -> bool:
-    user = (
-        await session.execute(select(User).where(User.email == email))
-    ).scalar_one_or_none()
-    if user is None or not user.is_active:
-        await invalidate_user_profile(email)
-        return False
-    if expected_version is not None and user.token_version != expected_version:
-        await invalidate_user_profile(email)
-        return False
-    await set_cached_user_profile(user)
-    return True
-
-
 async def _register_stream(redis, user_key: str, stream_id: str) -> bool:
     """Count this stream against the user's cap; False if over it."""
     key = _STREAMS_PREFIX + user_key
@@ -285,20 +256,10 @@ async def _cleanup_stream_slot(streams_key: str, stream_id: str) -> None:
 
 
 async def _check_session_active(raw_token: str) -> None:
-    payload = decode_token(raw_token, TOKEN_TYPE_ACCESS)
-    token_ver = payload.get("ver")
-    is_revoked, cached_profile = await check_revocation_and_get_profile(payload)
-    if is_revoked:
-        raise TokenError("revoked")
-    if cached_profile is not None:
-        if not cached_profile.is_active:
-            raise TokenError("user disabled")
-        if token_ver is not None and cached_profile.token_version != token_ver:
-            raise TokenError("token version mismatch")
-        return
-    async with _session_factory() as session:
-        if not await _is_active_user(session, payload["sub"], token_ver):
-            raise TokenError("user disabled")
+    try:
+        await verify_access_session(raw_token, session_factory=_session_factory)
+    except SessionAuthError as exc:
+        raise TokenError(exc.reason)
 
 
 def _matches_job_skills(job_data: dict, user_skills: set) -> bool:
@@ -421,20 +382,11 @@ async def job_event_generator(
 
 async def _verify_sse_caller(access_token: Optional[str]) -> Tuple[dict, str]:
     """Authenticate an SSE caller, verify active status, and register a stream slot."""
-    payload = _authorize(access_token)
-    token_ver = payload.get("ver")
-    is_revoked, cached_profile = await check_revocation_and_get_profile(payload)
-    if is_revoked:
-        raise HTTPException(status_code=401, detail="Token revoked")
-    if cached_profile is not None:
-        if not cached_profile.is_active:
-            raise HTTPException(status_code=401, detail="Account unavailable")
-        if token_ver is not None and cached_profile.token_version != token_ver:
-            raise HTTPException(status_code=401, detail="Token revoked")
-    else:
-        async with _session_factory() as session:
-            if not await _is_active_user(session, payload["sub"], token_ver):
-                raise HTTPException(status_code=401, detail="Account unavailable")
+    try:
+        verified = await verify_access_session(access_token, session_factory=_session_factory)
+    except SessionAuthError as exc:
+        raise HTTPException(status_code=401, detail=exc.detail)
+    payload = verified.payload
 
     stream_id = uuid.uuid4().hex
     if not await _register_stream(await get_redis_pool(), payload["sub"], stream_id):

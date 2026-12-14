@@ -193,7 +193,7 @@ async def test_request_id_header_and_prometheus_metrics_endpoint(
     await flush_metrics_async(fake_redis, include_sse=True)
 
     monkeypatch.setattr(
-        "app.core.metrics._fetch_broker_queue_depths",
+        "app.core.task_ops.get_broker_queue_depths_async",
         lambda: _async_const({"default": 1, "scraping": 4, "ai": 2}),
     )
 

@@ -1,6 +1,6 @@
 import { renderHook, waitFor, act } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { useJobs, useJob, usePrefetchJob, useTriggerScrape, jobQueryKey } from "@/hooks/useJobs";
+import { useJobs, useJob, usePrefetchJob, jobQueryKey } from "@/hooks/useJobs";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { jobsApi, JobListResponse, Job, JobSummary } from "@/lib/api";
 
@@ -209,28 +209,6 @@ describe("Jobs Hooks (src/hooks/useJobs.ts)", () => {
       expect(getSpy).toHaveBeenCalledWith("job-prefetch");
       const cached = queryClient.getQueryData(jobQueryKey("job-prefetch"));
       expect(cached).toEqual(fullJob);
-    });
-  });
-
-  describe("useTriggerScrape", () => {
-    it("returns the task id without refetching jobs (the task hasn't run yet)", async () => {
-      vi.spyOn(jobsApi, "triggerScrape").mockResolvedValueOnce({
-        task_id: "task-abc",
-        status: "PENDING",
-      });
-
-      const { queryClient, wrapper } = createWrapper();
-      const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
-
-      const { result } = renderHook(() => useTriggerScrape(), { wrapper });
-
-      let data: { task_id: string } | undefined;
-      await act(async () => {
-        data = await result.current.mutateAsync("github");
-      });
-
-      expect(data?.task_id).toBe("task-abc");
-      expect(invalidateSpy).not.toHaveBeenCalled();
     });
   });
 });

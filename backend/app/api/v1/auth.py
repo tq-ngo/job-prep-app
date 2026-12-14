@@ -56,12 +56,8 @@ from app.core.security import (
     new_token_family,
     verify_password_async,
 )
-from app.core.user_cache import (
-    check_revocation_and_get_profile,
-    invalidate_user_profile,
-    set_cached_user_profile,
-    to_user_model,
-)
+from app.core.session_auth import SessionAuthError, verify_access_session
+from app.core.user_cache import invalidate_user_profile, set_cached_user_profile
 from app.models.users import User
 from app.schemas.user import UserCreate, UserRead, UserUpdate, normalize_email
 
@@ -92,38 +88,11 @@ async def get_current_user(
     session: AsyncSession = Depends(get_session),
 ) -> User:
     """Resolve the caller from an HttpOnly cookie, falling back to a bearer header."""
-    raw = access_token or token
-    if not raw:
-        raise _CREDENTIALS_EXC
-
     try:
-        payload = decode_token(raw, TOKEN_TYPE_ACCESS)
-    except TokenError:
+        verified = await verify_access_session(access_token or token, session=session)
+    except SessionAuthError:
         raise _CREDENTIALS_EXC
-
-    is_revoked, cached_profile = await check_revocation_and_get_profile(payload)
-    if is_revoked:
-        raise _CREDENTIALS_EXC
-
-    token_ver = payload.get("ver")
-
-    if cached_profile is not None:
-        if not cached_profile.is_active:
-            raise _CREDENTIALS_EXC
-        if token_ver is not None and cached_profile.token_version != token_ver:
-            raise _CREDENTIALS_EXC
-        return to_user_model(cached_profile)
-
-    result = await session.execute(select(User).where(User.email == payload["sub"]))
-    user = result.scalar_one_or_none()
-    if user is None or not user.is_active:
-        await invalidate_user_profile(payload["sub"])
-        raise _CREDENTIALS_EXC
-    if token_ver is not None and user.token_version != token_ver:
-        await invalidate_user_profile(payload["sub"])
-        raise _CREDENTIALS_EXC
-    await set_cached_user_profile(user)
-    return user
+    return verified.user
 
 
 async def require_admin(current_user: User = Depends(get_current_user)) -> User:

@@ -160,4 +160,28 @@ class CircuitBreaker:
             await pipe.execute()
 
 
+async def count_open_circuits(redis, *, prune_stale: bool = False) -> int:
+    """Count domains currently in OPEN state. Read-only unless `prune_stale=True`."""
+    open_domains = await redis.smembers(OPEN_DOMAINS_SET_KEY)
+    if not open_domains:
+        return 0
+    domains_list = list(open_domains)
+    async with redis.pipeline(transaction=False) as pipe:
+        for dom in domains_list:
+            pipe.get(f"{CB_PREFIX}:{dom}:state")
+        states = await pipe.execute()
+
+    open_count = 0
+    stale_domains = []
+    for dom, st in zip(domains_list, states):
+        if st == CircuitState.OPEN.value:
+            open_count += 1
+        else:
+            stale_domains.append(dom)
+
+    if prune_stale and stale_domains:
+        await redis.srem(OPEN_DOMAINS_SET_KEY, *stale_domains)
+    return open_count
+
+
 circuit_breaker = CircuitBreaker()

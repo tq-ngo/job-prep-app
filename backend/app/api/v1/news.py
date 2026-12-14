@@ -11,7 +11,7 @@ from app.core.database import get_session
 from app.core.datetime_utils import utc_today_start
 from app.core.http_hygiene import IdempotencyGuard
 from app.core.rate_limit import limiter
-from app.core.task_owner import record_task_owner
+from app.core.task_ops import dispatch_idempotent, enqueue_owned_tasks, status_url_for
 from app.core.url_guard import UnsafeUrlError, validate_crawl_url
 from app.models.news import NewsArticle
 from app.models.users import User
@@ -65,32 +65,24 @@ async def trigger_news_scrape(
     except UnsafeUrlError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    guard = IdempotencyGuard(
+    async def _dispatch():
+        (tid,) = await enqueue_owned_tasks(
+            [lambda: crawl_news_site.delay(safe_url)],
+            user_id=current_user.id,
+        )
+        status_url = status_url_for(tid)
+        return {
+            "status": "accepted",
+            "task_id": tid,
+            "message": f"Crawling {safe_url}",
+            "status_url": status_url,
+        }, status_url
+
+    return await dispatch_idempotent(
+        response,
         scope="news_scrape",
         user_id=current_user.id,
         idempotency_key=idempotency_key,
         fingerprint_payload={"url": safe_url},
+        dispatch_and_build=_dispatch,
     )
-    replay = await guard.begin()
-    if replay is not None:
-        if replay.location:
-            response.headers["Location"] = replay.location
-        return replay.body
-
-    try:
-        task = await asyncio.to_thread(crawl_news_site.delay, safe_url)
-        await record_task_owner([task.id], current_user.id)
-    except Exception:
-        await guard.release()
-        raise
-
-    status_url = f"/api/v1/tasks/{task.id}"
-    body = {
-        "status": "accepted",
-        "task_id": task.id,
-        "message": f"Crawling {safe_url}",
-        "status_url": status_url,
-    }
-    await guard.complete(body=body, location=status_url)
-    response.headers["Location"] = status_url
-    return body

@@ -14,7 +14,7 @@ from app.config import settings
 from app.core.database import get_session
 from app.core.logging_config import get_or_create_request_id, request_id_var
 from app.core.metrics import (
-    _METRICS_FLUSH_INTERVAL_SECONDS,
+    METRICS_FLUSH_INTERVAL_SECONDS,
     flush_metrics_async,
     record_http_request,
     render_prometheus_metrics,
@@ -110,7 +110,7 @@ async def metrics_flush_loop() -> None:
     """Periodically flush local HTTP/SSE metrics deltas to Redis."""
     try:
         while True:
-            await asyncio.sleep(_METRICS_FLUSH_INTERVAL_SECONDS)
+            await asyncio.sleep(METRICS_FLUSH_INTERVAL_SECONDS)
             await flush_metrics_async(include_sse=True)
     except asyncio.CancelledError:
         await flush_metrics_async(include_sse=True)

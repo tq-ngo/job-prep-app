@@ -24,7 +24,7 @@ from app.core.http_hygiene import (
 )
 from app.core.rate_limit import limiter
 from app.core.redis import get_cache_redis
-from app.core.task_owner import record_task_owner
+from app.core.task_ops import dispatch_idempotent, enqueue_owned_tasks, status_url_for
 from app.models.job import Job
 from app.models.users import User
 from app.schemas.job import JobListItem, JobListResponse, JobRead
@@ -473,63 +473,49 @@ async def trigger_scrape(
             detail=f"Unknown source '{source}'. Valid: {list(task_map.keys()) + ['all']}",
         )
 
-    guard = IdempotencyGuard(
+    linkedin_url = "https://www.linkedin.com/jobs/search/?keywords=software+engineer+intern"
+
+    async def _dispatch():
+        if source == "all":
+            ordered_sources = list(task_map.keys())
+            calls = [
+                (lambda fn=task_map[s], s_name=s: fn.delay(linkedin_url) if s_name == "linkedin" else fn.delay())
+                for s in ordered_sources
+            ]
+            ids = await enqueue_owned_tasks(calls, user_id=current_user.id)
+            task_entries = [{"source": s, "task_id": tid} for s, tid in zip(ordered_sources, ids)]
+            combined_task_id = ",".join(ids)
+            status_url = status_url_for(ids)
+            return {
+                "status": "accepted",
+                "task_id": combined_task_id,
+                "tasks": task_entries,
+                "message": f"Triggered {len(task_entries)} scrapers (each will self-skip if already running)",
+                "status_url": status_url,
+            }, status_url
+
+        call = (
+            (lambda: task_map[source].delay(linkedin_url))
+            if source == "linkedin"
+            else (lambda: task_map[source].delay())
+        )
+        (tid,) = await enqueue_owned_tasks([call], user_id=current_user.id)
+        status_url = status_url_for(tid)
+        return {
+            "status": "accepted",
+            "task_id": tid,
+            "message": f"Scraping {source} in background (will self-skip if already running)",
+            "status_url": status_url,
+        }, status_url
+
+    return await dispatch_idempotent(
+        response,
         scope="jobs_scrape",
         user_id=current_user.id,
         idempotency_key=idempotency_key,
         fingerprint_payload={"source": source},
+        dispatch_and_build=_dispatch,
     )
-    replay = await guard.begin()
-    if replay is not None:
-        if replay.location:
-            response.headers["Location"] = replay.location
-        return replay.body
-
-    try:
-        if source == "all":
-            task_ids = []
-            for src_name, src_task in task_map.items():
-                if src_name == "github":
-                    task = await asyncio.to_thread(src_task.delay)
-                else:
-                    task = await asyncio.to_thread(
-                        src_task.delay,
-                        "https://www.linkedin.com/jobs/search/?keywords=software+engineer+intern",
-                    )
-                task_ids.append({"source": src_name, "task_id": task.id})
-            await record_task_owner([t["task_id"] for t in task_ids], current_user.id)
-            combined_task_id = ",".join([t["task_id"] for t in task_ids])
-            status_url = f"/api/v1/tasks/{combined_task_id}"
-            body = {
-                "status": "accepted",
-                "task_id": combined_task_id,
-                "tasks": task_ids,
-                "message": f"Triggered {len(task_ids)} scrapers (each will self-skip if already running)",
-                "status_url": status_url,
-            }
-        else:
-            if source == "linkedin":
-                task = await asyncio.to_thread(
-                    task_map[source].delay,
-                    "https://www.linkedin.com/jobs/search/?keywords=software+engineer+intern",
-                )
-            else:
-                task = await asyncio.to_thread(task_map[source].delay)
-            await record_task_owner([task.id], current_user.id)
-            status_url = f"/api/v1/tasks/{task.id}"
-            body = {
-                "status": "accepted",
-                "task_id": task.id,
-                "message": f"Scraping {source} in background (will self-skip if already running)",
-                "status_url": status_url,
-            }
-    except Exception:
-        await guard.release()
-        raise
-
-    await guard.complete(body=body, location=status_url)
-    response.headers["Location"] = status_url
-    return body
 
 
 class FailedJobsRetryRequest(BaseModel):
@@ -593,40 +579,27 @@ async def retry_failed_jobs(
     _: None = Depends(require_csrf),
 ):
     """Move failed jobs back to `raw` and optionally enqueue a batch enrichment run."""
-    filters = [Job.scrape_status == "failed", Job.is_active == True]  # noqa: E712
-    if payload.job_ids:
-        filters.append(Job.id.in_(payload.job_ids))
+    from app.core.enrichment_claim import JOB_CLAIMS
 
-    candidate_ids = (
-        await session.execute(
-            select(Job.id)
-            .where(*filters)
-            .order_by(Job.scraped_at.desc(), Job.id)
-            .limit(payload.limit)
-        )
-    ).scalars().all()
-
-    if not candidate_ids:
+    updated_ids = await JOB_CLAIMS.requeue_failed(
+        session,
+        row_ids=payload.job_ids,
+        limit=payload.limit,
+        extra_filters=(Job.is_active == True,),  # noqa: E712
+        order_by=(Job.scraped_at.desc(), Job.id),
+    )
+    if not updated_ids:
         return {"requeued": 0, "job_ids": [], "task_id": None, "status_url": None}
-
-    updated_ids = (
-        await session.execute(
-            update(Job)
-            .where(Job.id.in_(candidate_ids), Job.scrape_status == "failed")
-            .values(scrape_status="raw", queued_at=None)
-            .returning(Job.id)
-        )
-    ).scalars().all()
-    await session.commit()
 
     task_id = None
     status_url = None
     if updated_ids and payload.enqueue:
         batch_size = min(max(len(updated_ids), 1), 100)
-        task = await asyncio.to_thread(process_raw_jobs_batch.delay, batch_size)
-        await record_task_owner([task.id], current_user.id)
-        task_id = task.id
-        status_url = f"/api/v1/tasks/{task.id}"
+        (task_id,) = await enqueue_owned_tasks(
+            [lambda: process_raw_jobs_batch.delay(batch_size)],
+            user_id=current_user.id,
+        )
+        status_url = status_url_for(task_id)
         response.status_code = 202
         response.headers["Location"] = status_url
 

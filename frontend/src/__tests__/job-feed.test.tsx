@@ -34,8 +34,8 @@ vi.mock("next/navigation", async () => {
 });
 
 let emitJobEvent: ((event: JobEvent) => void) | undefined;
-vi.mock("@/hooks/useJobAlerts", () => ({
-  useJobAlerts: ({ onEvent }: { onEvent?: (event: JobEvent) => void } = {}) => {
+vi.mock("@/hooks/useSseStream", () => ({
+  useSseStream: ({ onEvent }: { onEvent?: (event: JobEvent) => void } = {}) => {
     emitJobEvent = onEvent;
     return { connected: true };
   },

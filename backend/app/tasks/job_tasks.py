@@ -27,6 +27,7 @@ from app.ai.skill_extractor import extract_job_attributes
 from app.config import settings
 from app.core.database import create_worker_session_ctx
 from app.core.datetime_utils import as_utc, utc_now
+from app.core.enrichment_claim import JOB_CLAIMS, tasks_per_minute as _tasks_per_minute
 from app.core.events import KIND_ENRICHED, job_event_payload, publish_job_event
 from app.core.locks import acquire_lock, release_lock
 from app.core.redis import create_worker_cache_redis, create_worker_redis
@@ -51,16 +52,6 @@ CALLS_PER_ENRICHMENT = 2
 QUEUE_DEPTH_MINUTES = 2
 STUCK_AFTER_MINUTES = 60
 LINKEDIN_STALE_AFTER_DAYS = 21
-
-
-def _tasks_per_minute(rate: str) -> float:
-    """Parse a Celery rate limit ("2/m", "30/h", "1/s", or bare "5" = per second)."""
-    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(?:/\s*([smh]))?\s*", rate or "")
-    if not match:
-        return 1.0
-    count = float(match.group(1))
-    per = {"s": 1 / 60, "m": 1, "h": 60}[match.group(2) or "s"]
-    return count / per
 
 
 async def _publish_job_event(redis, job: Job, skills: list) -> None:
@@ -361,27 +352,10 @@ async def _scrape_linkedin(self, search_url: str, task_id: str = None):
 
 # ── AI enrichment ────────────────────────────────────────────────────────
 
-def _claimed(stmt, job_id: uuid.UUID, claimed_at: Optional[datetime]):
-    stmt = stmt.where(Job.id == job_id, Job.scrape_status == "queued")
-    if claimed_at is not None:
-        stmt = stmt.where(Job.queued_at == claimed_at)
-    return stmt
-
-
-def _holds_claim(job: Job, claimed_at: Optional[datetime]) -> bool:
-    if job.scrape_status != "queued":
-        return False
-    return claimed_at is None or as_utc(job.queued_at) == claimed_at
-
-
 async def _end_claim(job_id: uuid.UUID, claimed_at: Optional[datetime], status: str) -> bool:
     """Move a still-claimed job to `status` ('raw' to retry later, 'failed')."""
     async with create_worker_session_ctx() as session:
-        result = await session.execute(
-            _claimed(update(Job), job_id, claimed_at).values(scrape_status=status, queued_at=None)
-        )
-        await session.commit()
-        return bool(result.rowcount)
+        return (await JOB_CLAIMS.release(session, job_id, claimed_at, status=status)) is not None
 
 
 @celery_app.task(
@@ -404,7 +378,7 @@ async def _enrich_job_with_ai(self, job_id: str, claim: Optional[str] = None, ta
     """
     logger.info("[%s] Enriching job %s", task_id or self.request.id, job_id)
     jid = uuid.UUID(job_id)
-    claimed_at = datetime.fromisoformat(claim) if claim else None
+    claimed_at = JOB_CLAIMS.parse_claim(claim)
     redis = create_worker_redis()
 
     try:
@@ -414,7 +388,7 @@ async def _enrich_job_with_ai(self, job_id: str, claim: Optional[str] = None, ta
             if not job:
                 logger.error("Job %s not found", job_id)
                 return "missing"
-            if not _holds_claim(job, claimed_at):
+            if not JOB_CLAIMS.holds(job, claimed_at):
                 logger.info("Job %s is no longer claimed by this task — skipping", job_id)
                 return "skipped"
             job_title = job.title
@@ -453,10 +427,7 @@ async def _enrich_job_with_ai(self, job_id: str, claim: Optional[str] = None, ta
                 # Checkpoint extracted attributes before embedding so a failure on
                 # step 2 never discards step 1's Gemini call.
                 async with create_worker_session_ctx() as session:
-                    await session.execute(
-                        _claimed(update(Job), jid, claimed_at).values(**attr_updates)
-                    )
-                    await session.commit()
+                    await JOB_CLAIMS.checkpoint(session, jid, claimed_at, attr_updates)
 
             # Lead with title, company, and skills so truncation keeps high-signal metadata.
             skills_prefix = f"Skills: {', '.join(skills)}. " if skills else ""
@@ -466,14 +437,7 @@ async def _enrich_job_with_ai(self, job_id: str, claim: Optional[str] = None, ta
 
         # 3. Short conditional write session returning the refreshed Job row.
         async with create_worker_session_ctx() as session:
-            updated_job = (
-                await session.execute(
-                    _claimed(update(Job), jid, claimed_at)
-                    .values(**values)
-                    .returning(Job)
-                )
-            ).scalar_one_or_none()
-            await session.commit()
+            updated_job = await JOB_CLAIMS.complete(session, jid, claimed_at, values)
 
         if updated_job is None:
             logger.info("Job %s was re-claimed while enriching — result discarded", job_id)
@@ -550,44 +514,30 @@ async def _process_raw_jobs_batch(self, batch_size: int = 10, task_id: str = Non
 
     try:
         async with create_worker_session_ctx() as session:
-            queued = (await session.execute(
-                select(func.count()).select_from(Job).where(Job.scrape_status == "queued")
-            )).scalar_one()
-            limit = min(batch_size, capacity - queued)
-            if limit <= 0:
-                return f"Queue full ({queued} queued)"
+            queued, claimed = await JOB_CLAIMS.claim_batch(
+                session,
+                limit=batch_size,
+                capacity=capacity,
+                extra_raw_filters=(Job.is_active == True, Job.canonical_id.is_(None)),  # noqa: E712
+                order_by=Job.first_seen_at.desc(),
+            )
+        if capacity - queued <= 0:
+            return f"Queue full ({queued} queued)"
+        if not claimed:
+            return "No raw jobs found"
 
-            # Prioritize active canonical postings newest-first so fresh listings
-            # aren't starved behind old, closed, or duplicate rows.
-            claimed = (await session.execute(
-                text(
-                    """
-                    UPDATE jobs SET scrape_status = 'queued', queued_at = NOW()
-                    WHERE id IN (
-                        SELECT id FROM jobs
-                        WHERE scrape_status = 'raw'
-                          AND is_active = TRUE
-                          AND canonical_id IS NULL
-                        ORDER BY first_seen_at DESC
-                        LIMIT :limit
-                        FOR UPDATE SKIP LOCKED
-                    )
-                    RETURNING id, queued_at
-                    """
-                ),
-                {"limit": limit},
-            )).all()
-            await session.commit()
-
-            if not claimed:
-                return "No raw jobs found"
-
-            for job_id, queued_at in claimed:
+        enqueued = 0
+        for job_id, queued_at in claimed:
+            try:
                 await asyncio.to_thread(
                     enrich_job_with_ai.delay, str(job_id), as_utc(queued_at).isoformat()
                 )
+                enqueued += 1
+            except Exception as exc:
+                logger.warning("Failed to enqueue job %s for enrichment: %s", job_id, exc)
+                await _end_claim(job_id, queued_at, "raw")
 
-            return f"Enqueued {len(claimed)} jobs for enrichment"
+        return f"Enqueued {enqueued} jobs for enrichment"
 
     except Exception as exc:
         logger.error("Batch failed: %s", exc, exc_info=True)
@@ -604,17 +554,8 @@ def requeue_stuck_jobs(self, stale_after_minutes: int = STUCK_AFTER_MINUTES):
 
 
 async def _requeue_stuck_jobs(self, stale_after_minutes: int = STUCK_AFTER_MINUTES):
-    cutoff = utc_now() - timedelta(minutes=stale_after_minutes)
     async with create_worker_session_ctx() as session:
-        result = await session.execute(
-            update(Job)
-            .where(Job.scrape_status == "queued")
-            .where(or_(Job.queued_at.is_(None), Job.queued_at < cutoff))
-            .values(scrape_status="raw", queued_at=None)
-            .returning(Job.id)
-        )
-        count = len(result.fetchall())
-        await session.commit()
+        count = await JOB_CLAIMS.reap_stale(session, stale_after_minutes=stale_after_minutes)
     if count:
         logger.warning("Requeued %d jobs stuck in 'queued'", count)
     return f"Requeued {count}"

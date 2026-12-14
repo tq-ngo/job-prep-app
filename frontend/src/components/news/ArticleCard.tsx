@@ -1,5 +1,6 @@
 import { Clock, ExternalLink, Tag } from "lucide-react";
 import type { NewsArticle } from "@/lib/api";
+import { isSummaryPending } from "@/hooks/useNews";
 import { formatDate } from "@/lib/format";
 import Badge from "@/components/ui/Badge";
 import { cardClasses } from "@/components/ui/Card";
@@ -61,7 +62,7 @@ export default function ArticleCard({ article }: { article: NewsArticle }) {
           AI summary unavailable
         </p>
       )}
-      {!article.enriched_at && article.summary_status !== "failed" && (
+      {isSummaryPending(article) && (
         <p className="mt-2 inline-flex items-center gap-1.5 font-mono text-label-small text-on-surface-variant">
           <Spinner size={12} /> Summary pending
         </p>

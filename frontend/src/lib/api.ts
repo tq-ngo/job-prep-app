@@ -1,4 +1,6 @@
 import axios from "axios";
+import type { JobListParams } from "@/lib/job-filters";
+import { CSRF_COOKIE_NAME } from "./auth-cookies";
 import { API_BASE, googleLoginUrl } from "./urls";
 
 export { API_BASE, apiClient };
@@ -26,16 +28,25 @@ function readCookie(name: string): string | null {
 apiClient.interceptors.request.use((config) => {
   const method = (config.method || "get").toLowerCase();
   if (!["get", "head", "options"].includes(method)) {
-    const csrf = readCookie("csrf_token");
+    const csrf = readCookie(CSRF_COOKIE_NAME);
     if (csrf && config.headers) config.headers["X-CSRF-Token"] = csrf;
   }
   return config;
 });
 
 // Transparently refresh an expired access token, then replay the request.
-// Access tokens are short-lived (15 min), so without this every session
-// would bounce to /login a quarter of an hour after signing in.
+// Shared across the 401 response interceptor and `authApi.refresh()` (used by SSE)
+// so concurrent REST and SSE refreshes coalesce into a single POST.
 let refreshPromise: Promise<unknown> | null = null;
+
+function refreshSessionSingleFlight(): Promise<unknown> {
+  if (!refreshPromise) {
+    refreshPromise = apiClient.post("/api/v1/auth/refresh").finally(() => {
+      refreshPromise = null;
+    });
+  }
+  return refreshPromise;
+}
 
 apiClient.interceptors.response.use(
   (response) => response,
@@ -55,20 +66,12 @@ apiClient.interceptors.response.use(
     // 3. Not an auth call (login, refresh, register)
     // 4. A session actually exists (indicated by the csrf_token cookie). If there's no
     //    CSRF cookie, the user is unauthenticated — do NOT spam /refresh or trigger reload loops.
-    const hasSessionCookie = Boolean(readCookie("csrf_token"));
+    const hasSessionCookie = Boolean(readCookie(CSRF_COOKIE_NAME));
 
     if (status === 401 && !isAuthCall && !original?._retried && hasSessionCookie) {
       original._retried = true;
       try {
-        // Collapse concurrent 401s into a single refresh call.
-        if (!refreshPromise) {
-          refreshPromise = apiClient
-            .post("/api/v1/auth/refresh")
-            .finally(() => {
-              refreshPromise = null;
-            });
-        }
-        await refreshPromise;
+        await refreshSessionSingleFlight();
         return apiClient(original);
       } catch (refreshError) {
         const refreshStatus = (refreshError as { response?: { status?: number } })?.response?.status;
@@ -163,18 +166,7 @@ export interface JobListResponse {
 }
 
 export const jobsApi = {
-  list: async (params: {
-    page?: number;
-    page_size?: number;
-    source?: string;
-    is_remote?: boolean;
-    q?: string;
-    category?: string;
-    work_type?: string;
-    sponsorship?: string;
-    skill?: string;
-    sort_by?: string;
-  }): Promise<JobListResponse> => {
+  list: async (params: JobListParams): Promise<JobListResponse> => {
     const { data } = await apiClient.get("/api/v1/jobs/", { params });
     return data;
   },
@@ -233,10 +225,10 @@ export const authApi = {
   },
   /** Rotate the session cookies. Rejects when the session is gone. */
   refresh: async () => {
-    await apiClient.post("/api/v1/auth/refresh");
+    await refreshSessionSingleFlight();
   },
   /** True when a session probably exists (the readable CSRF cookie is set). */
-  hasSessionHint: () => Boolean(readCookie("csrf_token")),
+  hasSessionHint: () => Boolean(readCookie(CSRF_COOKIE_NAME)),
   googleLoginUrl,
   register: async (email: string, password: string) => {
     const { data } = await apiClient.post<User>("/api/v1/auth/register", { email, password });

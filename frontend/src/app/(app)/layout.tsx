@@ -3,56 +3,26 @@ import { redirect } from "next/navigation";
 import DashboardNavbar from "@/components/DashboardNavbar";
 import SkipLink from "@/components/SkipLink";
 import { AuthProvider } from "@/context/AuthContext";
-import type { User } from "@/lib/api";
+import {
+  buildAuthResumeUrl,
+  CSRF_COOKIE_NAME,
+  RESUME_GUARD_COOKIE_NAME,
+} from "@/lib/auth-cookies";
+import { resolveServerSession } from "@/lib/server-api";
 import { PATHNAME_HEADER, SESSION_INVALID_REASON } from "@/proxy";
-import { INTERNAL_API_URL } from "@/lib/server-api";
 import { safeNextPath } from "@/lib/urls";
 
-type SessionResolution =
-  | { status: "authenticated"; user: User }
-  | { status: "unauthenticated" }
-  | { status: "unavailable" };
-
-/**
- * Authoritative server-side session verification against `/api/v1/auth/me`.
- *
- * Fails CLOSED on 5xx / 429 / network outages instead of rendering protected
- * `{children}`, so a revoked or disabled session can never bypass this check
- * during a backend hiccup.
- */
-async function resolveInitialSession(): Promise<SessionResolution> {
-  const cookieStore = await cookies();
-  const cookieHeader = cookieStore.toString();
-  if (!cookieHeader) return { status: "unauthenticated" };
-  try {
-    const res = await fetch(`${INTERNAL_API_URL}/api/v1/auth/me`, {
-      headers: { cookie: cookieHeader },
-      cache: "no-store",
-    });
-    if (res.status === 401 || res.status === 403) {
-      return { status: "unauthenticated" };
-    }
-    if (!res.ok) {
-      return { status: "unavailable" };
-    }
-    const user = (await res.json()) as User;
-    return { status: "authenticated", user };
-  } catch {
-    return { status: "unavailable" };
-  }
-}
-
 export default async function ProtectedLayout({ children }: { children: React.ReactNode }) {
-  const session = await resolveInitialSession();
+  const session = await resolveServerSession();
 
   if (session.status === "unauthenticated") {
     const [headerList, cookieStore] = await Promise.all([headers(), cookies()]);
     const pathname = safeNextPath(headerList.get(PATHNAME_HEADER), "/jobs");
     const hasRefreshHint = typeof cookieStore.has === "function"
-      ? cookieStore.has("csrf_token") && !cookieStore.has("auth_resume_attempt")
+      ? cookieStore.has(CSRF_COOKIE_NAME) && !cookieStore.has(RESUME_GUARD_COOKIE_NAME)
       : false;
     if (hasRefreshHint) {
-      redirect(`/api/v1/auth/resume?next=${encodeURIComponent(pathname)}`);
+      redirect(buildAuthResumeUrl(pathname));
     }
     redirect(`/login?next=${encodeURIComponent(pathname)}&reason=${SESSION_INVALID_REASON}`);
   }

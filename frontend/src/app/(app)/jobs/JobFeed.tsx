@@ -1,12 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Briefcase } from "lucide-react";
-import { Job, JobEvent, JobListResponse, JobSummary } from "@/lib/api";
-import { hasActiveFilters, sameFilters, toListParams, type JobFilters, type JobListParams } from "@/lib/job-filters";
-import { jobQueryKey, useJob, useJobs } from "@/hooks/useJobs";
-import { useJobAlerts } from "@/hooks/useJobAlerts";
+import type { JobListResponse, JobSummary } from "@/lib/api";
+import { hasActiveFilters, type JobFilters } from "@/lib/job-filters";
+import { useJob, useLiveJobsFeed } from "@/hooks/useJobs";
 import { DESKTOP_QUERY, useMediaQuery } from "@/hooks/useMediaQuery";
 import Alert from "@/components/ui/Alert";
 import { Button } from "@/components/ui/Button";
@@ -17,23 +15,6 @@ import JobFeedToolbar from "@/components/jobs/JobFeedToolbar";
 import JobList, { JobListSkeleton } from "@/components/jobs/JobList";
 import JobListPagination from "@/components/jobs/JobListPagination";
 import { useJobFeedUrlState } from "@/components/jobs/useJobFeedUrlState";
-
-const MAX_DISPLAY_TOTAL = 500;
-
-function isUnfilteredDatePageOne(params: JobListParams | undefined): boolean {
-  if (!params) return false;
-  return (
-    (params.page ?? 1) === 1 &&
-    !params.q &&
-    !params.category &&
-    !params.source &&
-    !params.work_type &&
-    !params.sponsorship &&
-    !params.skill &&
-    !params.is_remote &&
-    (!params.sort_by || params.sort_by === "date")
-  );
-}
 
 interface JobFeedProps {
   initialData?: JobListResponse;
@@ -50,112 +31,12 @@ interface JobFeedProps {
 export default function JobFeed({ initialData, initialDataUpdatedAt, initialFilters }: JobFeedProps) {
   const { filters, activeJobId, setFilter, clearFilters, setPage, jobHref, openJob, closeJob } = useJobFeedUrlState();
   const isDesktop = useMediaQuery(DESKTOP_QUERY);
-  const queryClient = useQueryClient();
 
-  // The server seeded exactly one filter set; only that query may use it.
-  const seeded = initialData && initialFilters && sameFilters(initialFilters, filters);
-  const listParams = toListParams(filters);
-  const jobsQuery = useJobs(listParams, seeded ? { initialData, initialDataUpdatedAt } : {});
-  const { data, isLoading, isError, isPlaceholderData, refetch } = jobsQuery;
-  const jobs = data?.items ?? [];
-
-  // ── Continuous live updates ─────────────────────────────────────────────
-  // Newly retrieved postings from background crawlers are pushed directly
-  // into unfiltered page-1 feeds without manual refreshes or alert popups.
-  const invalidateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const { connected: sseConnected } = useJobAlerts({
-    onEvent: useCallback(
-      (event: JobEvent) => {
-        if (event.kind === "created") {
-          // Only optimistically prepend into unfiltered, page-1, date-sorted queries
-          // so filtered views or deeper pages never receive mismatched rows.
-          queryClient.setQueriesData<JobListResponse>(
-            {
-              queryKey: ["jobs"],
-              predicate: (query) => isUnfilteredDatePageOne(query.queryKey[1] as JobListParams | undefined),
-            },
-            (old) => {
-              if (!old) return old;
-              if (old.items.some((job) => job.id === event.id)) return old;
-
-              const newJob: JobSummary = {
-                id: event.id,
-                title: event.title,
-                company: event.company,
-                company_domain: event.company_domain ?? null,
-                location: event.location,
-                skills: event.skills ?? [],
-                apply_url: event.apply_url,
-                source: event.source,
-                is_remote: event.is_remote,
-                sponsorship_status: event.sponsorship_status ?? null,
-                sponsorship_label: event.sponsorship_label ?? null,
-                category: event.category ?? null,
-                posted_at: event.posted_at ?? null,
-                scraped_at: new Date().toISOString(),
-                salary_min: event.salary_min ?? null,
-                salary_max: event.salary_max ?? null,
-                salary_currency: event.salary_currency ?? "USD",
-                salary_period: (event.salary_period as "hour" | "year") ?? null,
-              };
-
-              const hitCap = Boolean(old.capped) || old.total >= MAX_DISPLAY_TOTAL;
-              const nextTotal = hitCap ? Math.min(old.total, MAX_DISPLAY_TOTAL) : old.total + 1;
-              const maxItems = old.page_size || old.items.length + 1;
-
-              return {
-                ...old,
-                total: nextTotal,
-                capped: hitCap || nextTotal >= MAX_DISPLAY_TOTAL ? true : old.capped,
-                items: [newJob, ...old.items].slice(0, maxItems),
-              };
-            },
-          );
-
-          if (invalidateTimerRef.current) clearTimeout(invalidateTimerRef.current);
-          invalidateTimerRef.current = setTimeout(() => {
-            queryClient.invalidateQueries({ queryKey: ["jobs"] });
-          }, 300);
-        } else if (event.kind === "enriched") {
-          const patch = {
-            skills: event.skills,
-            ...(event.location !== undefined ? { location: event.location } : {}),
-            ...(event.is_remote !== undefined ? { is_remote: event.is_remote } : {}),
-            ...(event.sponsorship_status !== undefined ? { sponsorship_status: event.sponsorship_status } : {}),
-            ...(event.sponsorship_label !== undefined ? { sponsorship_label: event.sponsorship_label } : {}),
-            ...(event.category !== undefined ? { category: event.category } : {}),
-            ...(event.salary_min !== undefined ? { salary_min: event.salary_min } : {}),
-            ...(event.salary_max !== undefined ? { salary_max: event.salary_max } : {}),
-            ...(event.salary_currency !== undefined ? { salary_currency: event.salary_currency } : {}),
-            ...(event.salary_period !== undefined
-              ? { salary_period: (event.salary_period as "hour" | "year" | null) ?? null }
-              : {}),
-          };
-
-          queryClient.setQueriesData<JobListResponse>({ queryKey: ["jobs"] }, (old) => {
-            if (!old) return old;
-            return {
-              ...old,
-              items: old.items.map((job) => (job.id === event.id ? { ...job, ...patch } : job)),
-            };
-          });
-          queryClient.setQueryData<Job>(jobQueryKey(event.id), (old) => {
-            if (!old) return old;
-            return { ...old, ...patch };
-          });
-          queryClient.invalidateQueries({ queryKey: jobQueryKey(event.id) });
-        }
-      },
-      [queryClient],
-    ),
+  const { data, jobs, listParams, isLoading, isError, isPlaceholderData, refetch, sseConnected } = useLiveJobsFeed(filters, {
+    initialData,
+    initialDataUpdatedAt,
+    initialFilters,
   });
-
-  useEffect(() => {
-    return () => {
-      if (invalidateTimerRef.current) clearTimeout(invalidateTimerRef.current);
-    };
-  }, []);
 
   const listPaneRef = useRef<HTMLElement>(null);
   const scrollListToTop = () => {

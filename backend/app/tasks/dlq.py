@@ -24,22 +24,6 @@ DLQ_MAX_ENTRIES = 500
 _MAX_ERROR_CHARS = 500
 _MAX_ARG_CHARS = 300
 
-RETRYABLE_TASKS = frozenset(
-    {
-        "app.tasks.job_tasks.scrape_github",
-        "app.tasks.job_tasks.scrape_linkedin",
-        "app.tasks.job_tasks.enrich_job_with_ai",
-        "app.tasks.job_tasks.process_raw_jobs_batch",
-        "app.tasks.job_tasks.requeue_stuck_jobs",
-        "app.tasks.job_tasks.deactivate_stale_jobs",
-        "app.tasks.job_tasks.backfill_descriptions",
-        "app.tasks.news_tasks.crawl_news_site",
-        "app.tasks.news_tasks.scrape_google_news",
-        "app.tasks.news_tasks.summarize_article",
-        "app.tasks.news_tasks.process_pending_news_summaries",
-    }
-)
-
 
 def _sanitize_value(value: Any) -> Any:
     if isinstance(value, str):

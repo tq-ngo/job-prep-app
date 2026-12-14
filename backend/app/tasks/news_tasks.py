@@ -176,50 +176,27 @@ def _build_rss_fallback_html(item: Dict[str, Optional[str]]) -> str:
 
 async def save_article_and_queue_summary(url: str, html: str, session):
     """Persist an article, emit a live SSE creation event, and claim+queue summarization."""
-    from sqlalchemy import update
-    from app.models.news import NewsArticle
+    from app.core.enrichment_claim import NEWS_CLAIMS
     from app.scraping.news_parser import process_and_save_article
 
     article = await process_and_save_article(url, html, session)
     if article is None:
         return None
 
-    claim_iso: Optional[str] = None
+    claimed_ts: Optional[datetime] = None
     if article.enriched_at is None and article.summary_status in ("raw", "failed"):
-        claim_ts = utc_now()
-        claimed = (
-            await session.execute(
-                update(NewsArticle)
-                .where(
-                    NewsArticle.id == article.id,
-                    NewsArticle.enriched_at.is_(None),
-                    NewsArticle.summary_status.in_(("raw", "failed")),
-                )
-                .values(summary_status="queued", queued_at=claim_ts)
-                .returning(NewsArticle)
-            )
-        ).scalar_one_or_none()
-        await session.commit()
+        claimed = await NEWS_CLAIMS.claim_one(session, article.id, from_statuses=("raw", "failed"))
         if claimed is not None:
-            article = claimed
-            claim_iso = as_utc(claim_ts).isoformat()
+            article, claimed_ts = claimed
 
     await _best_effort_publish_news(news_event_payload(article, NEWS_KIND_CREATED))
 
-    if claim_iso is not None:
+    if claimed_ts is not None:
+        claim_iso = as_utc(claimed_ts).isoformat()
         try:
             await asyncio.to_thread(summarize_article.delay, str(article.id), claim_iso)
         except Exception:
-            await session.execute(
-                update(NewsArticle)
-                .where(
-                    NewsArticle.id == article.id,
-                    NewsArticle.summary_status == "queued",
-                    NewsArticle.queued_at == as_utc(datetime.fromisoformat(claim_iso)),
-                )
-                .values(summary_status="raw", queued_at=None)
-            )
-            await session.commit()
+            await NEWS_CLAIMS.release(session, article.id, claimed_ts, status="raw")
             raise
     return article
 
@@ -360,41 +337,17 @@ async def _scrape_google_news(self):
         await redis.aclose(close_connection_pool=True)
 
 
-def _claimed_news(stmt, article_id: uuid.UUID, claimed_at: Optional[datetime]):
-    from app.models.news import NewsArticle
-
-    stmt = stmt.where(NewsArticle.id == article_id, NewsArticle.summary_status == "queued")
-    if claimed_at is not None:
-        stmt = stmt.where(NewsArticle.queued_at == claimed_at)
-    return stmt
-
-
-def _holds_news_claim(article, claimed_at: Optional[datetime]) -> bool:
-    if article.enriched_at is not None or article.summary_status != "queued":
-        return False
-    return claimed_at is None or as_utc(article.queued_at) == claimed_at
-
-
 async def _end_news_claim(
     article_id: uuid.UUID,
     claimed_at: Optional[datetime],
     status: str,
 ):
     """Transition a still-claimed NewsArticle to `status` ('raw' or 'failed')."""
-    from sqlalchemy import update
     from app.core.database import create_worker_session_ctx
-    from app.models.news import NewsArticle
+    from app.core.enrichment_claim import NEWS_CLAIMS
 
     async with create_worker_session_ctx() as session:
-        updated = (
-            await session.execute(
-                _claimed_news(update(NewsArticle), article_id, claimed_at)
-                .values(summary_status=status, queued_at=None)
-                .returning(NewsArticle)
-            )
-        ).scalar_one_or_none()
-        await session.commit()
-        return updated
+        return await NEWS_CLAIMS.release(session, article_id, claimed_at, status=status)
 
 
 @celery_app.task(
@@ -419,7 +372,6 @@ async def _summarize_article(
     claim: Optional[str] = None,
     throttle_attempt: int = 0,
 ):
-    from sqlalchemy import update
     from app.ai.gemini_client import (
         GeminiConfigError,
         GeminiThrottled,
@@ -429,12 +381,13 @@ async def _summarize_article(
         set_daily_quota_cooldown,
     )
     from app.core.database import create_worker_session_ctx
+    from app.core.enrichment_claim import NEWS_CLAIMS
     from app.core.redis import worker_redis_ctx
     from app.models.news import NewsArticle
     from app.scraping.news_parser import extractive_summary, summarize_with_ai
 
     aid = uuid.UUID(article_id)
-    claimed_at = as_utc(datetime.fromisoformat(claim)) if claim else None
+    claimed_at = NEWS_CLAIMS.parse_claim(claim)
 
     # 1. Short read session — verify/acquire claim and close before Gemini network I/O.
     async with create_worker_session_ctx() as session:
@@ -442,23 +395,11 @@ async def _summarize_article(
         if article is None:
             return "skipped"
         if claimed_at is None and article.enriched_at is None and article.summary_status == "raw":
-            claimed_at = utc_now()
-            article = (
-                await session.execute(
-                    update(NewsArticle)
-                    .where(
-                        NewsArticle.id == aid,
-                        NewsArticle.enriched_at.is_(None),
-                        NewsArticle.summary_status == "raw",
-                    )
-                    .values(summary_status="queued", queued_at=claimed_at)
-                    .returning(NewsArticle)
-                )
-            ).scalar_one_or_none()
-            await session.commit()
-            if article is None:
+            claimed = await NEWS_CLAIMS.claim_one(session, aid, from_statuses=("raw",))
+            if claimed is None:
                 return "skipped"
-        elif not _holds_news_claim(article, claimed_at):
+            article, claimed_at = claimed
+        elif not NEWS_CLAIMS.holds(article, claimed_at):
             return "skipped"
         title = article.title or ""
         content = article.content_clean or article.summary or ""
@@ -487,15 +428,10 @@ async def _summarize_article(
                 elif throttle_attempt < MAX_SUMMARY_THROTTLE_RETRIES:
                     new_claim = utc_now()
                     async with create_worker_session_ctx() as session:
-                        reclaimed = (
-                            await session.execute(
-                                _claimed_news(update(NewsArticle), aid, claimed_at)
-                                .values(queued_at=new_claim)
-                                .returning(NewsArticle.id)
-                            )
-                        ).scalar_one_or_none()
-                        await session.commit()
-                    if reclaimed is None:
+                        reclaimed = await NEWS_CLAIMS.checkpoint(
+                            session, aid, claimed_at, {"queued_at": new_claim}
+                        )
+                    if not reclaimed:
                         return "superseded"
                     try:
                         await asyncio.to_thread(
@@ -549,21 +485,13 @@ async def _summarize_article(
 
         # 3. Short conditional write session.
         async with create_worker_session_ctx() as session:
-            updated_article = (
-                await session.execute(
-                    _claimed_news(update(NewsArticle), aid, claimed_at)
-                    .values(
-                        summary=summary,
-                        categories=categories,
-                        tags=tags,
-                        enriched_at=utc_now(),
-                        summary_status=final_status,
-                        queued_at=None,
-                    )
-                    .returning(NewsArticle)
-                )
-            ).scalar_one_or_none()
-            await session.commit()
+            updated_article = await NEWS_CLAIMS.complete(
+                session,
+                aid,
+                claimed_at,
+                {"summary": summary, "categories": categories, "tags": tags},
+                final_status=final_status,
+            )
 
         if updated_article is None:
             return "superseded"
@@ -589,75 +517,33 @@ def process_pending_news_summaries(self, batch_size: int = 5):
 
 async def _process_pending_news_summaries(self, batch_size: int = 5):
     """Reap stuck queued articles and claim today's raw articles for summarization."""
-    from sqlalchemy import func, or_, select, update
-    from app.models.news import NewsArticle
     from app.core.database import create_worker_session_ctx
-    from app.tasks.job_tasks import _tasks_per_minute
+    from app.core.enrichment_claim import NEWS_CLAIMS, tasks_per_minute
+    from app.models.news import NewsArticle
 
-    now = utc_now()
     today_start = utc_today_start()
-    stuck_cutoff = now - timedelta(minutes=STUCK_NEWS_AFTER_MINUTES)
-    capacity = max(1, round(_tasks_per_minute(settings.GEMINI_RATE_LIMIT) * NEWS_QUEUE_DEPTH_MINUTES))
+    capacity = max(1, round(tasks_per_minute(settings.GEMINI_RATE_LIMIT) * NEWS_QUEUE_DEPTH_MINUTES))
 
     async with create_worker_session_ctx() as session:
-        reaped_rows = (
-            await session.execute(
-                update(NewsArticle)
-                .where(NewsArticle.summary_status == "queued")
-                .where(NewsArticle.enriched_at.is_(None))
-                .where(or_(NewsArticle.queued_at.is_(None), NewsArticle.queued_at < stuck_cutoff))
-                .values(summary_status="raw", queued_at=None)
-                .returning(NewsArticle.id)
-            )
-        ).fetchall()
-        reaped = len(reaped_rows)
+        reaped = await NEWS_CLAIMS.reap_stale(session, stale_after_minutes=STUCK_NEWS_AFTER_MINUTES)
+        queued, claimed = await NEWS_CLAIMS.claim_batch(
+            session,
+            limit=batch_size,
+            capacity=capacity,
+            extra_queued_filters=(NewsArticle.scraped_at >= today_start,),
+            extra_raw_filters=(NewsArticle.scraped_at >= today_start,),
+            order_by=NewsArticle.scraped_at.desc(),
+        )
 
-        queued = (
-            await session.execute(
-                select(func.count())
-                .select_from(NewsArticle)
-                .where(NewsArticle.summary_status == "queued")
-                .where(NewsArticle.scraped_at >= today_start)
-            )
-        ).scalar_one()
+    if capacity - queued <= 0:
+        return f"Reaped {reaped}; Queue full ({queued} queued)"
+    if not claimed:
+        return f"Reaped {reaped}; No pending news"
 
-        limit = min(batch_size, capacity - queued)
-        if limit <= 0:
-            await session.commit()
-            return f"Reaped {reaped}; Queue full ({queued} queued)"
-
-        candidate_ids = (
-            await session.execute(
-                select(NewsArticle.id)
-                .where(NewsArticle.summary_status == "raw")
-                .where(NewsArticle.enriched_at.is_(None))
-                .where(NewsArticle.scraped_at >= today_start)
-                .order_by(NewsArticle.scraped_at.desc())
-                .limit(limit)
-                .with_for_update(skip_locked=True)
-            )
-        ).scalars().all()
-
-        if not candidate_ids:
-            await session.commit()
-            return f"Reaped {reaped}; No pending news"
-
-        claim_ts = utc_now()
-        claimed_ids = (
-            await session.execute(
-                update(NewsArticle)
-                .where(NewsArticle.id.in_(candidate_ids))
-                .values(summary_status="queued", queued_at=claim_ts)
-                .returning(NewsArticle.id)
-            )
-        ).scalars().all()
-        await session.commit()
-
-    claim_iso = as_utc(claim_ts).isoformat()
     enqueued = 0
-    for aid in claimed_ids:
+    for aid, claim_ts in claimed:
         try:
-            await asyncio.to_thread(summarize_article.delay, str(aid), claim_iso)
+            await asyncio.to_thread(summarize_article.delay, str(aid), as_utc(claim_ts).isoformat())
             enqueued += 1
         except Exception as exc:
             logger.warning("Failed to enqueue summary for %s: %s", aid, exc)

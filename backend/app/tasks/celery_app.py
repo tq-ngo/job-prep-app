@@ -24,12 +24,12 @@ from app.core.logging_config import (
     task_name_var,
 )
 from app.core.metrics import flush_metrics_sync, record_celery_task_event
+from app.core.task_ops import CELERY_QUEUES, TASK_ROUTES
 from app.tasks.dlq import record_dlq_entry_sync
 from app.tasks.runtime import DEFAULT_TASK_TIMEOUT, HARD_LIMIT_GRACE
 
 logger = logging.getLogger(__name__)
 
-CELERY_QUEUES = ("default", "scraping", "ai")
 BROKER_QUEUE_WARN_DEPTH = 500
 
 
@@ -61,21 +61,8 @@ if backend_ssl := _redis_ssl_options(settings.CELERY_RESULT_BACKEND):
 # Configuration
 celery_app.conf.update(
     **_extra_ssl_conf,
-    # Task routing: different task types go to different queues
-    # This lets you scale scraping workers independently from AI workers
-    task_routes={
-        "app.tasks.job_tasks.scrape_github": {"queue": "scraping"},
-        "app.tasks.job_tasks.scrape_linkedin": {"queue": "scraping"},
-        "app.tasks.job_tasks.enrich_job_with_ai": {"queue": "ai"},
-        "app.tasks.job_tasks.process_raw_jobs_batch": {"queue": "ai"},
-        "app.tasks.job_tasks.requeue_stuck_jobs": {"queue": "ai"},
-        "app.tasks.job_tasks.deactivate_stale_jobs": {"queue": "default"},
-        "app.tasks.job_tasks.backfill_descriptions": {"queue": "scraping"},
-        "app.tasks.news_tasks.crawl_news_site": {"queue": "scraping"},
-        "app.tasks.news_tasks.summarize_article": {"queue": "ai"},
-        "app.tasks.news_tasks.process_pending_news_summaries": {"queue": "ai"},
-        "app.tasks.news_tasks.scrape_google_news": {"queue": "scraping"},
-    },
+    # Task routing: single registry owned by app.core.task_ops
+    task_routes=TASK_ROUTES,
     
     # Serialization: JSON is readable and cross-language compatible
     task_serializer="json",

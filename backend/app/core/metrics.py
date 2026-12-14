@@ -9,17 +9,16 @@ containers without extra third-party dependencies or filesystem multiprocess loc
   opens) flush at task completion via `flush_metrics_sync()`.
 - If Redis is unreachable, `/metrics` degrades gracefully to process-local counts.
 """
+from dataclasses import dataclass
 import json
 import logging
 import os
 import socket
 import threading
 import time
-from typing import Any, Dict, Iterable, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterable, Optional, Tuple
 
 import redis as sync_redis
-import redis.asyncio as aioredis
-from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -47,12 +46,10 @@ _HTTP_HIST_SUM_KEY = "metrics:http:hist_sum"
 _HTTP_HIST_COUNT_KEY = "metrics:http:hist_count"
 _EVENT_COUNTERS_KEY = "metrics:events:counters"
 _SSE_WORKERS_KEY = "metrics:sse:workers"
-_OPEN_DOMAINS_SET_KEY = "cb:v1:open_domains"
-_DLQ_LIST_KEY = "celery:dlq"
-_CELERY_QUEUES = ("default", "scraping", "ai")
 
 _SSE_STALE_SECONDS = 90.0
-_METRICS_FLUSH_INTERVAL_SECONDS = 5.0
+METRICS_FLUSH_INTERVAL_SECONDS = 5.0
+_METRICS_FLUSH_INTERVAL_SECONDS = METRICS_FLUSH_INTERVAL_SECONDS
 _WORKER_INSTANCE_ID = f"{socket.gethostname()}:{os.getpid()}"
 
 _lock = threading.Lock()
@@ -285,53 +282,52 @@ def flush_metrics_sync(redis_url: Optional[str] = None) -> None:
                 pass
 
 
-async def _fetch_broker_queue_depths() -> Dict[str, int]:
-    """Query pending list lengths on the Celery broker Redis with a tight timeout."""
-    client = None
-    try:
-        client = aioredis.Redis.from_url(
-            settings.CELERY_BROKER_URL,
-            decode_responses=True,
-            socket_connect_timeout=0.5,
-            socket_timeout=0.5,
-        )
-        async with client.pipeline(transaction=False) as pipe:
-            for q in _CELERY_QUEUES:
-                pipe.llen(q)
-            lengths = await pipe.execute()
-        return {q: int(n) for q, n in zip(_CELERY_QUEUES, lengths)}
-    except Exception as exc:
-        logger.debug("Broker queue depth metric read skipped: %s", exc)
-        return {}
-    finally:
-        if client is not None:
-            try:
-                await client.aclose(close_connection_pool=True)
-            except TypeError:
-                await client.aclose()
-            except Exception:
-                pass
+@dataclass(frozen=True)
+class MetricsReadouts:
+    """Injectable diagnostic readout adapters owned by their respective domain modules."""
+
+    open_breakers: Callable[[Any], Awaitable[int]]
+    dlq_depth: Callable[[Any], Awaitable[int]]
+    queue_depths: Callable[[], Awaitable[Dict[str, int]]]
+    job_statuses: Callable[[Optional[AsyncSession]], Awaitable[Dict[str, int]]]
 
 
-async def _fetch_job_status_counts(session: Optional[AsyncSession]) -> Dict[str, int]:
+async def _default_open_breakers(redis) -> int:
+    from app.scraping.circuit_breaker import count_open_circuits
+
+    return await count_open_circuits(redis, prune_stale=False)
+
+
+async def _default_dlq_depth(redis) -> int:
+    from app.core.task_ops import get_dlq_depth
+
+    return await get_dlq_depth(redis)
+
+
+async def _default_queue_depths() -> Dict[str, int]:
+    from app.core.task_ops import get_broker_queue_depths_async
+
+    return await get_broker_queue_depths_async()
+
+
+async def _default_job_statuses(session: Optional[AsyncSession]) -> Dict[str, int]:
     if session is None:
         return {}
     try:
-        from app.models.job import Job
+        from app.core.enrichment_claim import JOB_CLAIMS
 
-        rows = (
-            await session.execute(
-                select(Job.scrape_status, func.count(Job.id)).group_by(Job.scrape_status)
-            )
-        ).all()
-        counts = {"raw": 0, "queued": 0, "enriched": 0, "failed": 0}
-        for status_val, cnt in rows:
-            if status_val in counts:
-                counts[status_val] = int(cnt)
-        return counts
+        return await JOB_CLAIMS.count_by_status(session)
     except Exception as exc:
         logger.debug("Job status metric query skipped: %s", exc)
         return {}
+
+
+_DEFAULT_READOUTS = MetricsReadouts(
+    open_breakers=_default_open_breakers,
+    dlq_depth=_default_dlq_depth,
+    queue_depths=_default_queue_depths,
+    job_statuses=_default_job_statuses,
+)
 
 
 def _escape_label(value: Any) -> str:
@@ -355,8 +351,13 @@ def _append_metric_header(lines: list[str], name: str, metric_type: str, help_te
     lines.append(f"# TYPE {name} {metric_type}")
 
 
-async def render_prometheus_metrics(session: Optional[AsyncSession] = None) -> str:
+async def render_prometheus_metrics(
+    session: Optional[AsyncSession] = None,
+    *,
+    readouts: Optional[MetricsReadouts] = None,
+) -> str:
     """Flush worker metrics and render Prometheus text exposition format 0.0.4."""
+    active_readouts = readouts or _DEFAULT_READOUTS
     await flush_metrics_async(include_sse=True)
 
     http_c: Dict[str, int] = {}
@@ -377,8 +378,6 @@ async def render_prometheus_metrics(session: Optional[AsyncSession] = None) -> s
             pipe.hgetall(_HTTP_HIST_COUNT_KEY)
             pipe.hgetall(_EVENT_COUNTERS_KEY)
             pipe.hgetall(_SSE_WORKERS_KEY)
-            pipe.smembers(_OPEN_DOMAINS_SET_KEY)
-            pipe.llen(_DLQ_LIST_KEY)
             (
                 raw_hc,
                 raw_hb,
@@ -386,8 +385,6 @@ async def render_prometheus_metrics(session: Optional[AsyncSession] = None) -> s
                 raw_hcnt,
                 raw_ev,
                 raw_sse,
-                open_domains,
-                raw_dlq,
             ) = await pipe.execute()
 
         http_c = {k: int(v) for k, v in (raw_hc or {}).items()}
@@ -395,7 +392,6 @@ async def render_prometheus_metrics(session: Optional[AsyncSession] = None) -> s
         http_hs = {k: float(v) for k, v in (raw_hs or {}).items()}
         http_hc = {k: int(v) for k, v in (raw_hcnt or {}).items()}
         ev_c = {k: int(v) for k, v in (raw_ev or {}).items()}
-        dlq_depth = int(raw_dlq or 0)
 
         now = time.time()
         stale_worker_ids = []
@@ -412,20 +408,8 @@ async def render_prometheus_metrics(session: Optional[AsyncSession] = None) -> s
         if stale_worker_ids:
             await redis.hdel(_SSE_WORKERS_KEY, *stale_worker_ids)
 
-        if open_domains:
-            stale_domains = []
-            async with redis.pipeline(transaction=False) as cb_pipe:
-                domains_list = list(open_domains)
-                for dom in domains_list:
-                    cb_pipe.get(f"cb:v1:{dom}:state")
-                states = await cb_pipe.execute()
-            for dom, st in zip(domains_list, states):
-                if st == "OPEN":
-                    open_breakers += 1
-                else:
-                    stale_domains.append(dom)
-            if stale_domains:
-                await redis.srem(_OPEN_DOMAINS_SET_KEY, *stale_domains)
+        open_breakers = await active_readouts.open_breakers(redis)
+        dlq_depth = await active_readouts.dlq_depth(redis)
     except Exception as exc:
         logger.debug("Metrics Redis read fell back to local state: %s", exc)
         with _lock:
@@ -436,8 +420,8 @@ async def render_prometheus_metrics(session: Optional[AsyncSession] = None) -> s
             ev_c = dict(_local_event_counters)
             sse_totals = dict(_sse_local_counts)
 
-    queue_depths = await _fetch_broker_queue_depths()
-    job_statuses = await _fetch_job_status_counts(session)
+    queue_depths = await active_readouts.queue_depths()
+    job_statuses = await active_readouts.job_statuses(session)
 
     lines: list[str] = []
 
@@ -494,11 +478,10 @@ async def render_prometheus_metrics(session: Optional[AsyncSession] = None) -> s
         "gauge",
         "Pending messages in Celery Redis broker queues.",
     )
-    for q in _CELERY_QUEUES:
-        if q in queue_depths:
-            lines.append(
-                f"jobprep_celery_queue_depth{_fmt_labels({'queue': q})} {queue_depths[q]}"
-            )
+    for q, depth in queue_depths.items():
+        lines.append(
+            f"jobprep_celery_queue_depth{_fmt_labels({'queue': q})} {depth}"
+        )
 
     gemini_rl_lines: list[str] = []
     gemini_th_lines: list[str] = []
@@ -579,9 +562,9 @@ async def render_prometheus_metrics(session: Optional[AsyncSession] = None) -> s
             "gauge",
             "Count of jobs in PostgreSQL grouped by scrape_status.",
         )
-        for st in ("raw", "queued", "enriched", "failed"):
+        for st, cnt in job_statuses.items():
             lines.append(
-                f"jobprep_jobs_by_status{_fmt_labels({'status': st})} {job_statuses.get(st, 0)}"
+                f"jobprep_jobs_by_status{_fmt_labels({'status': st})} {cnt}"
             )
 
     return "\n".join(lines) + "\n"

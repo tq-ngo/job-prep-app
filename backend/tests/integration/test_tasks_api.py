@@ -2,7 +2,7 @@ import pytest
 from unittest.mock import MagicMock, patch
 from httpx import AsyncClient
 
-from app.core.task_owner import record_task_owner
+from app.core.task_ops import record_task_owner
 
 
 @pytest.mark.integration

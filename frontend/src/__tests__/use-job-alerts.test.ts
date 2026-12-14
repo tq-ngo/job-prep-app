@@ -1,7 +1,16 @@
 import { renderHook, act } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { useJobAlerts } from "@/hooks/useJobAlerts";
-import { authApi } from "@/lib/api";
+import { useSseStream } from "@/hooks/useSseStream";
+import { authApi, type JobEvent } from "@/lib/api";
+
+function useJobStream({ skills = "", onEvent }: { skills?: string; onEvent?: (event: JobEvent) => void } = {}) {
+  return useSseStream<JobEvent>({
+    path: "/api/v1/stream/jobs/alerts",
+    eventName: "job",
+    query: skills ? { skills } : undefined,
+    onEvent,
+  });
+}
 
 type EventListenerFn = (e: unknown) => void;
 
@@ -40,7 +49,7 @@ class MockEventSource {
   }
 }
 
-describe("useJobAlerts SSE Hook (src/hooks/useJobAlerts.ts)", () => {
+describe("useJobStream SSE Hook (src/hooks/useJobStream.ts)", () => {
   beforeEach(() => {
     MockEventSource.instances = [];
     global.EventSource = MockEventSource as unknown as typeof EventSource;
@@ -55,7 +64,7 @@ describe("useJobAlerts SSE Hook (src/hooks/useJobAlerts.ts)", () => {
   });
 
   it("connects to SSE endpoint with credentials and skills param", () => {
-    const { result } = renderHook(() => useJobAlerts({ skills: "python,react" }));
+    const { result } = renderHook(() => useJobStream({ skills: "python,react" }));
 
     expect(MockEventSource.instances).toHaveLength(1);
     const es = MockEventSource.instances[0];
@@ -71,7 +80,7 @@ describe("useJobAlerts SSE Hook (src/hooks/useJobAlerts.ts)", () => {
 
   it("dispatches incoming 'job' events to callback", () => {
     const onEvent = vi.fn();
-    renderHook(() => useJobAlerts({ onEvent }));
+    renderHook(() => useJobStream({ onEvent }));
 
     const es = MockEventSource.instances[0];
     const jobPayload = {
@@ -97,7 +106,7 @@ describe("useJobAlerts SSE Hook (src/hooks/useJobAlerts.ts)", () => {
   });
 
   it("proactively refreshes session and reconnects on 'auth-expired' event", async () => {
-    renderHook(() => useJobAlerts());
+    renderHook(() => useJobStream());
     const es = MockEventSource.instances[0];
 
     await act(async () => {
@@ -109,7 +118,7 @@ describe("useJobAlerts SSE Hook (src/hooks/useJobAlerts.ts)", () => {
   });
 
   it("schedules reconnect with exponential backoff on onerror", async () => {
-    renderHook(() => useJobAlerts());
+    renderHook(() => useJobStream());
     const es = MockEventSource.instances[0];
 
     act(() => {
@@ -127,7 +136,7 @@ describe("useJobAlerts SSE Hook (src/hooks/useJobAlerts.ts)", () => {
   });
 
   it("cleans up EventSource and event listeners on unmount", () => {
-    const { unmount } = renderHook(() => useJobAlerts());
+    const { unmount } = renderHook(() => useJobStream());
     const es = MockEventSource.instances[0];
 
     unmount();
@@ -136,7 +145,7 @@ describe("useJobAlerts SSE Hook (src/hooks/useJobAlerts.ts)", () => {
 
   it("stops reconnecting when refresh returns 403", async () => {
     vi.spyOn(authApi, "refresh").mockRejectedValueOnce({ response: { status: 403 } });
-    renderHook(() => useJobAlerts());
+    renderHook(() => useJobStream());
     const es = MockEventSource.instances[0];
 
     await act(async () => {
@@ -148,7 +157,7 @@ describe("useJobAlerts SSE Hook (src/hooks/useJobAlerts.ts)", () => {
   });
 
   it("keeps slow 60s reconnect attempts after exhausting fast backoff retries", async () => {
-    renderHook(() => useJobAlerts());
+    renderHook(() => useJobStream());
 
     for (let i = 0; i < 10; i++) {
       const es = MockEventSource.instances.at(-1)!;

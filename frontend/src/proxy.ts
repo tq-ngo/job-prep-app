@@ -21,9 +21,11 @@ const AUDIENCE = 'job-prep-app:api'
 // expire milliseconds later before (app)/layout.tsx calls /api/v1/auth/me.
 const EXPIRY_BUFFER_SECONDS = 5
 
-const RESUME_GUARD_COOKIE = 'auth_resume_attempt'
+import { CSRF_COOKIE_NAME, RESUME_GUARD_COOKIE_NAME } from '@/lib/auth-cookies'
+
+const RESUME_GUARD_COOKIE = RESUME_GUARD_COOKIE_NAME
 const RESUME_GUARD_SECONDS = 15
-const SESSION_HINT_COOKIE = 'csrf_token'
+const SESSION_HINT_COOKIE = CSRF_COOKIE_NAME
 
 export const SESSION_INVALID_REASON = 'session_invalid'
 export const PATHNAME_HEADER = 'x-app-pathname'

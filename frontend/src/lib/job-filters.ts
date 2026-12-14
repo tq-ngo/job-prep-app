@@ -94,8 +94,8 @@ export function parseJobFilters(get: (key: string) => string | null | undefined)
 }
 
 export interface JobListParams {
-  page: number;
-  page_size: number;
+  page?: number;
+  page_size?: number;
   q?: string;
   category?: string;
   source?: string;
