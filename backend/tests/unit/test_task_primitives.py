@@ -133,3 +133,36 @@ def test_run_async_passes_args_and_result():
         return a + b
 
     assert run_async(add, 2, 3) == 5
+
+
+@pytest.mark.unit
+def test_run_async_preserves_caller_thread_and_celery_request():
+    from celery.exceptions import Retry
+    from app.tasks.news_tasks import summarize_article
+
+    caller_tid = threading.get_ident()
+    observed = {}
+
+    async def inspect_context():
+        observed["tid"] = threading.get_ident()
+        observed["retries"] = summarize_article.request.retries
+        observed["called_directly"] = summarize_article.request.called_directly
+        with pytest.raises(Retry):
+            summarize_article.retry(exc=RuntimeError("boom"), countdown=5)
+
+    summarize_article.push_request(
+        id="task-thread-test",
+        retries=2,
+        called_directly=False,
+        is_eager=True,
+    )
+    try:
+        run_async(inspect_context)
+    finally:
+        summarize_article.pop_request()
+
+    assert observed == {
+        "tid": caller_tid,
+        "retries": 2,
+        "called_directly": False,
+    }

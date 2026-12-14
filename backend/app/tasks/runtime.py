@@ -16,8 +16,6 @@ little above its timeout, as a backstop that kills the process.
 import asyncio
 from typing import Any, Awaitable, Callable
 
-from asgiref.sync import async_to_sync
-
 from app.core.database import worker_engine_scope
 
 # Default in-loop budget for a task body; celery_app sets the matching
@@ -30,9 +28,10 @@ HARD_LIMIT_GRACE = 60
 def run_async(
     fn: Callable[..., Awaitable[Any]], *args: Any, timeout: float = DEFAULT_TASK_TIMEOUT
 ) -> Any:
+    """Run an async task body on the worker thread so Celery's thread-local request_stack stays intact."""
     async def _runner():
         async with worker_engine_scope():
             async with asyncio.timeout(timeout):
                 return await fn(*args)
 
-    return async_to_sync(_runner)()
+    return asyncio.run(_runner())
