@@ -268,8 +268,10 @@ async def _replay_since(stream_name: str, last_event_id: str) -> list[Tuple[str,
 
 async def _refresh_heartbeat(streams_key: str, stream_id: str) -> None:
     redis = await get_redis_pool()
+    now = time.time()
     async with redis.pipeline(transaction=False) as pipe:
-        pipe.zadd(streams_key, {stream_id: time.time()})
+        pipe.zadd(streams_key, {stream_id: now})
+        pipe.zremrangebyscore(streams_key, "-inf", now - _STREAM_STALE_SECONDS)
         pipe.expire(streams_key, _STREAM_STALE_SECONDS)
         await pipe.execute()
 
@@ -388,8 +390,8 @@ async def _stream_from_hub(
         logger.info("SSE connection closed by client (%s)", event_name)
     finally:
         sse_stream_closed(stream_metric_key)
-        await hub.unsubscribe(queue)
         await _cleanup_stream_slot(streams_key, stream_id)
+        await hub.unsubscribe(queue)
 
 
 async def job_event_generator(

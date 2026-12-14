@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { API_BASE, authApi } from "@/lib/api";
 
 const MAX_RECONNECT_DELAY = 30000;
+const SLOW_RECONNECT_DELAY = 60000;
 const MAX_RECONNECT_ATTEMPTS = 10;
 const BASE_RECONNECT_DELAY = 1000;
 const REFRESH_MIN_INTERVAL = 30000;
@@ -111,8 +112,11 @@ export function useSseStream<TEvent>({
     };
 
     const scheduleReconnect = () => {
-      if (disposed || !sessionAlive || attempt >= MAX_RECONNECT_ATTEMPTS) return;
-      const delay = Math.min(BASE_RECONNECT_DELAY * 2 ** attempt, MAX_RECONNECT_DELAY);
+      if (disposed || !sessionAlive) return;
+      const delay =
+        attempt < MAX_RECONNECT_ATTEMPTS
+          ? Math.min(BASE_RECONNECT_DELAY * 2 ** attempt, MAX_RECONNECT_DELAY)
+          : SLOW_RECONNECT_DELAY;
       attempt += 1;
       timer = setTimeout(() => {
         void tryRefresh(false).then(connect);

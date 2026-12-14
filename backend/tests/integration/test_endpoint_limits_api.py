@@ -175,12 +175,18 @@ async def test_sse_caps_streams_per_user(fake_redis):
 
 @pytest.mark.unit
 async def test_sse_stale_streams_free_their_slots(fake_redis):
-    from app.api.v1.sse import MAX_STREAMS_PER_USER, _register_stream
+    from app.api.v1.sse import MAX_STREAMS_PER_USER, _refresh_heartbeat, _register_stream
 
     key = "sse:streams:u@example.com"
     # Streams whose process died without cleanup: heartbeats from 1970.
     await fake_redis.zadd(key, {f"dead{i}": 1.0 for i in range(MAX_STREAMS_PER_USER)})
     assert await _register_stream(fake_redis, "u@example.com", "fresh")
+
+    # Heartbeat refresh on an active stream also prunes expired stale members.
+    await fake_redis.zadd(key, {"leaked": 1.0})
+    await _refresh_heartbeat(key, "fresh")
+    assert await fake_redis.zscore(key, "leaked") is None
+    assert await fake_redis.zscore(key, "fresh") is not None
 
 
 @pytest.mark.integration

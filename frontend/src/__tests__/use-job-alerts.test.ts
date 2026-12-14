@@ -146,4 +146,37 @@ describe("useJobAlerts SSE Hook (src/hooks/useJobAlerts.ts)", () => {
 
     expect(MockEventSource.instances).toHaveLength(1);
   });
+
+  it("keeps slow 60s reconnect attempts after exhausting fast backoff retries", async () => {
+    renderHook(() => useJobAlerts());
+
+    for (let i = 0; i < 10; i++) {
+      const es = MockEventSource.instances.at(-1)!;
+      act(() => {
+        es.onerror?.();
+      });
+      const delay = Math.min(1000 * 2 ** i, 30_000);
+      await act(async () => {
+        vi.advanceTimersByTime(delay);
+        await Promise.resolve();
+      });
+    }
+    expect(MockEventSource.instances).toHaveLength(11);
+
+    // 11th error falls back to 60s interval instead of giving up permanently.
+    act(() => {
+      MockEventSource.instances.at(-1)!.onerror?.();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(30_000);
+      await Promise.resolve();
+    });
+    expect(MockEventSource.instances).toHaveLength(11);
+
+    await act(async () => {
+      vi.advanceTimersByTime(30_000);
+      await Promise.resolve();
+    });
+    expect(MockEventSource.instances).toHaveLength(12);
+  });
 });
