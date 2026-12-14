@@ -170,6 +170,42 @@ async def test_admin_dlq_list_retry_and_delete_endpoints(
     assert failed_job.scrape_status == "queued"
     assert failed_job.queued_at is not None
 
+    # Retrying summarize_article re-claims a failed NewsArticle ('failed' -> 'queued').
+    failed_news = NewsArticle(
+        title="Failed News",
+        url="https://news.example.com/failed-dlq",
+        url_sha256="c" * 64,
+        source_domain="news.example.com",
+        summary_status="failed",
+        scraped_at=utc_now(),
+    )
+    mock_db_session.add(failed_news)
+    await mock_db_session.commit()
+    await mock_db_session.refresh(failed_news)
+
+    news_dlq_entry = build_dlq_entry(
+        task_id="news-t",
+        task_name="app.tasks.news_tasks.summarize_article",
+        queue="ai",
+        args=[str(failed_news.id)],
+        kwargs={},
+        exception=RuntimeError("503"),
+    )
+    await fake_redis.lpush(DLQ_LIST_KEY, json.dumps(news_dlq_entry))
+
+    send_news_mock = MagicMock(return_value=SimpleNamespace(id="requeued-news-1"))
+    with patch("app.api.v1.tasks.celery_app.send_task", send_news_mock):
+        news_retry = await client.post(
+            f"/api/v1/tasks/dlq/{news_dlq_entry['entry_id']}/retry",
+            cookies=admin_auth_headers["cookies"],
+            headers=admin_auth_headers["headers"],
+        )
+    assert news_retry.status_code == 202
+    assert send_news_mock.call_args.args[0] == "app.tasks.news_tasks.summarize_article"
+    await mock_db_session.refresh(failed_news)
+    assert failed_news.summary_status == "queued"
+    assert failed_news.queued_at is not None
+
     # Delete remaining disallowed entry.
     deleted = await client.delete(
         f"/api/v1/tasks/dlq/{disallowed_entry['entry_id']}",

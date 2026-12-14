@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field
 from sqlmodel import select
-from sqlalchemy import func
+from sqlalchemy import case, func
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.news import NewsArticle
@@ -130,7 +130,7 @@ async def summarize_with_ai(
             schema=ArticleSummary,
             system_instruction=_NEWS_SYSTEM_PROMPT,
             temperature=0.2,
-            max_tokens=1024,
+            max_tokens=2048,
         )
         summary = _URL_RE.sub("", str(data.summary).strip()).strip()[:_MAX_SUMMARY_LEN]
         categories = _sanitize_tag_list(data.categories)
@@ -273,6 +273,7 @@ async def process_and_save_article(url: str, html: str, session: AsyncSession) -
         "summary": meta["meta_desc"],
         "source_domain": meta["source_domain"],
         "scraped_at": now,
+        "summary_status": "raw",
     }
 
     stmt = (
@@ -287,6 +288,11 @@ async def process_and_save_article(url: str, html: str, session: AsyncSession) -
                 "published_at": func.coalesce(NewsArticle.published_at, values["published_at"]),
                 "summary": func.coalesce(NewsArticle.summary, values["summary"]),
                 "scraped_at": values["scraped_at"],
+                "summary_status": case(
+                    (NewsArticle.enriched_at.is_not(None), NewsArticle.summary_status),
+                    (NewsArticle.summary_status == "queued", "queued"),
+                    else_="raw",
+                ),
             },
         )
         .returning(NewsArticle)

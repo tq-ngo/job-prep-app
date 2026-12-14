@@ -20,4 +20,5 @@ class NewsRead(BaseModel):
     # None while the AI summary is still queued; `summary` then holds the
     # page's own meta description.
     enriched_at: Optional[datetime] = None
+    summary_status: str = "raw"
     model_config = {"from_attributes": True}

@@ -36,6 +36,7 @@ RETRYABLE_TASKS = frozenset(
         "app.tasks.news_tasks.crawl_news_site",
         "app.tasks.news_tasks.scrape_google_news",
         "app.tasks.news_tasks.summarize_article",
+        "app.tasks.news_tasks.process_pending_news_summaries",
     }
 )
 

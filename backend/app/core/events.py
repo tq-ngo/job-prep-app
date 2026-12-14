@@ -26,6 +26,7 @@ NEWS_STREAM = "news:events"
 NEWS_STREAM_MAXLEN = 500
 NEWS_KIND_CREATED = "created"
 NEWS_KIND_SUMMARIZED = "summarized"
+NEWS_KIND_FAILED = "failed"
 NEWS_KIND_PRUNED = "pruned"
 
 
@@ -63,6 +64,7 @@ def news_event_payload(article, kind: str) -> dict:
         "categories": list(article.categories or []) if article.categories is not None else None,
         "tags": list(article.tags or []) if article.tags is not None else None,
         "enriched_at": article.enriched_at.isoformat() if getattr(article, "enriched_at", None) else None,
+        "summary_status": getattr(article, "summary_status", "raw"),
     }
 
 

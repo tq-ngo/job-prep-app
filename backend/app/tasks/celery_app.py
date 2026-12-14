@@ -73,6 +73,7 @@ celery_app.conf.update(
         "app.tasks.job_tasks.backfill_descriptions": {"queue": "scraping"},
         "app.tasks.news_tasks.crawl_news_site": {"queue": "scraping"},
         "app.tasks.news_tasks.summarize_article": {"queue": "ai"},
+        "app.tasks.news_tasks.process_pending_news_summaries": {"queue": "ai"},
         "app.tasks.news_tasks.scrape_google_news": {"queue": "scraping"},
     },
     
@@ -164,6 +165,12 @@ celery_app.conf.update(
         "scrape-google-news-daily": {
             "task": "app.tasks.news_tasks.scrape_google_news",
             "schedule": crontab(hour=7, minute=0),
+        },
+        # Reap stuck news summaries and recover any un-summarized today articles.
+        "process-pending-news-every-minute": {
+            "task": "app.tasks.news_tasks.process_pending_news_summaries",
+            "schedule": 60,
+            "kwargs": {"batch_size": 5},
         },
     },
 )

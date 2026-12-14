@@ -15,6 +15,7 @@ from app.core import redis as core_redis
 from app.core.task_owner import owns_all, record_task_owner
 from app.core.url_guard import UnsafeUrlError, validate_crawl_url
 from app.models.job import Job
+from app.models.news import NewsArticle
 from app.models.users import User
 from app.tasks.celery_app import celery_app
 from app.tasks.dlq import RETRYABLE_TASKS, get_dlq_entry, list_dlq_entries, remove_dlq_entry
@@ -134,6 +135,31 @@ async def retry_dead_letter_task(
             )
         await session.commit()
         args = [str(jid), now.isoformat()]
+        kwargs = {}
+    elif task_name == "app.tasks.news_tasks.summarize_article":
+        raw_aid = args[0] if args else kwargs.get("article_id")
+        try:
+            aid = uuid.UUID(str(raw_aid))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="Dead-letter entry has invalid article_id")
+        now = utc_now()
+        claim_res = await session.execute(
+            update(NewsArticle)
+            .where(
+                NewsArticle.id == aid,
+                NewsArticle.enriched_at.is_(None),
+                NewsArticle.summary_status.in_(("raw", "failed")),
+            )
+            .values(summary_status="queued", queued_at=now)
+            .returning(NewsArticle.id)
+        )
+        if claim_res.scalar_one_or_none() is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Article is not in a retryable ('raw' or 'failed') state",
+            )
+        await session.commit()
+        args = [str(aid), now.isoformat()]
         kwargs = {}
 
     task = await asyncio.to_thread(

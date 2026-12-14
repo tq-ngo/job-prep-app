@@ -65,6 +65,7 @@ def test_celery_ignores_unpolled_task_results_and_keeps_polled_results():
         "app.tasks.job_tasks.backfill_descriptions",
         "app.tasks.news_tasks.scrape_google_news",
         "app.tasks.news_tasks.summarize_article",
+        "app.tasks.news_tasks.process_pending_news_summaries",
     ]
     for name in background_tasks:
         assert celery_app.tasks[name].ignore_result is True

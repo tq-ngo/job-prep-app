@@ -5,7 +5,7 @@ import logging
 import random
 import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Dict, List, Optional
 from urllib.parse import urlparse
@@ -14,6 +14,7 @@ from app.config import settings
 from app.core.datetime_utils import as_utc, utc_now, utc_today_start
 from app.core.events import (
     NEWS_KIND_CREATED,
+    NEWS_KIND_FAILED,
     NEWS_KIND_PRUNED,
     NEWS_KIND_SUMMARIZED,
     news_event_payload,
@@ -29,6 +30,8 @@ GOOGLE_NEWS_TIMEOUT = 900
 NEWS_LOCK_TTL_SECONDS = 1800
 MAX_GOOGLE_NEWS_STORIES = 15
 MAX_SUMMARY_THROTTLE_RETRIES = 5
+STUCK_NEWS_AFTER_MINUTES = 15
+NEWS_QUEUE_DEPTH_MINUTES = 2
 
 GOOGLE_NEWS_FEEDS = (
     "https://news.google.com/rss/search?q=(%22software+engineering%22+OR+%22artificial+intelligence%22+OR+%22cloud+computing%22+OR+cybersecurity+OR+semiconductor+OR+OpenAI+OR+Anthropic+OR+%22tech+startup%22+OR+programming)+when:1d&hl=en-US&gl=US&ceid=US:en",
@@ -172,14 +175,52 @@ def _build_rss_fallback_html(item: Dict[str, Optional[str]]) -> str:
 
 
 async def save_article_and_queue_summary(url: str, html: str, session):
-    """Persist an article, emit a live SSE creation event, and queue summarization."""
+    """Persist an article, emit a live SSE creation event, and claim+queue summarization."""
+    from sqlalchemy import update
+    from app.models.news import NewsArticle
     from app.scraping.news_parser import process_and_save_article
 
     article = await process_and_save_article(url, html, session)
-    if article is not None:
-        await _best_effort_publish_news(news_event_payload(article, NEWS_KIND_CREATED))
-        if article.enriched_at is None:
-            await asyncio.to_thread(summarize_article.delay, str(article.id))
+    if article is None:
+        return None
+
+    claim_iso: Optional[str] = None
+    if article.enriched_at is None and article.summary_status in ("raw", "failed"):
+        claim_ts = utc_now()
+        claimed = (
+            await session.execute(
+                update(NewsArticle)
+                .where(
+                    NewsArticle.id == article.id,
+                    NewsArticle.enriched_at.is_(None),
+                    NewsArticle.summary_status.in_(("raw", "failed")),
+                )
+                .values(summary_status="queued", queued_at=claim_ts)
+                .returning(NewsArticle)
+            )
+        ).scalar_one_or_none()
+        await session.commit()
+        if claimed is not None:
+            article = claimed
+            claim_iso = as_utc(claim_ts).isoformat()
+
+    await _best_effort_publish_news(news_event_payload(article, NEWS_KIND_CREATED))
+
+    if claim_iso is not None:
+        try:
+            await asyncio.to_thread(summarize_article.delay, str(article.id), claim_iso)
+        except Exception:
+            await session.execute(
+                update(NewsArticle)
+                .where(
+                    NewsArticle.id == article.id,
+                    NewsArticle.summary_status == "queued",
+                    NewsArticle.queued_at == as_utc(datetime.fromisoformat(claim_iso)),
+                )
+                .values(summary_status="raw", queued_at=None)
+            )
+            await session.commit()
+            raise
     return article
 
 
@@ -319,6 +360,43 @@ async def _scrape_google_news(self):
         await redis.aclose(close_connection_pool=True)
 
 
+def _claimed_news(stmt, article_id: uuid.UUID, claimed_at: Optional[datetime]):
+    from app.models.news import NewsArticle
+
+    stmt = stmt.where(NewsArticle.id == article_id, NewsArticle.summary_status == "queued")
+    if claimed_at is not None:
+        stmt = stmt.where(NewsArticle.queued_at == claimed_at)
+    return stmt
+
+
+def _holds_news_claim(article, claimed_at: Optional[datetime]) -> bool:
+    if article.enriched_at is not None or article.summary_status != "queued":
+        return False
+    return claimed_at is None or as_utc(article.queued_at) == claimed_at
+
+
+async def _end_news_claim(
+    article_id: uuid.UUID,
+    claimed_at: Optional[datetime],
+    status: str,
+):
+    """Transition a still-claimed NewsArticle to `status` ('raw' or 'failed')."""
+    from sqlalchemy import update
+    from app.core.database import create_worker_session_ctx
+    from app.models.news import NewsArticle
+
+    async with create_worker_session_ctx() as session:
+        updated = (
+            await session.execute(
+                _claimed_news(update(NewsArticle), article_id, claimed_at)
+                .values(summary_status=status, queued_at=None)
+                .returning(NewsArticle)
+            )
+        ).scalar_one_or_none()
+        await session.commit()
+        return updated
+
+
 @celery_app.task(
     name="app.tasks.news_tasks.summarize_article",
     bind=True,
@@ -326,14 +404,27 @@ async def _scrape_google_news(self):
     queue="ai",
     rate_limit=settings.GEMINI_RATE_LIMIT,
 )
-def summarize_article(self, article_id: str, throttle_attempt: int = 0):
-    return run_async(_summarize_article, self, article_id, throttle_attempt)
+def summarize_article(
+    self,
+    article_id: str,
+    claim: Optional[str] = None,
+    throttle_attempt: int = 0,
+):
+    return run_async(_summarize_article, self, article_id, claim, throttle_attempt)
 
 
-async def _summarize_article(self, article_id: str, throttle_attempt: int = 0):
+async def _summarize_article(
+    self,
+    article_id: str,
+    claim: Optional[str] = None,
+    throttle_attempt: int = 0,
+):
+    from sqlalchemy import update
     from app.ai.gemini_client import (
+        GeminiConfigError,
         GeminiThrottled,
         GeminiTransientError,
+        GeminiTruncatedError,
         acquire_gemini_slots,
         set_daily_quota_cooldown,
     )
@@ -343,60 +434,235 @@ async def _summarize_article(self, article_id: str, throttle_attempt: int = 0):
     from app.scraping.news_parser import extractive_summary, summarize_with_ai
 
     aid = uuid.UUID(article_id)
+    claimed_at = as_utc(datetime.fromisoformat(claim)) if claim else None
 
-    # 1. Short read session — close before Gemini network I/O.
+    # 1. Short read session — verify/acquire claim and close before Gemini network I/O.
     async with create_worker_session_ctx() as session:
         article = await session.get(NewsArticle, aid)
-        if article is None or article.enriched_at is not None:
+        if article is None:
+            return "skipped"
+        if claimed_at is None and article.enriched_at is None and article.summary_status == "raw":
+            claimed_at = utc_now()
+            article = (
+                await session.execute(
+                    update(NewsArticle)
+                    .where(
+                        NewsArticle.id == aid,
+                        NewsArticle.enriched_at.is_(None),
+                        NewsArticle.summary_status == "raw",
+                    )
+                    .values(summary_status="queued", queued_at=claimed_at)
+                    .returning(NewsArticle)
+                )
+            ).scalar_one_or_none()
+            await session.commit()
+            if article is None:
+                return "skipped"
+        elif not _holds_news_claim(article, claimed_at):
             return "skipped"
         title = article.title or ""
         content = article.content_clean or article.summary or ""
 
     # 2. Gemini summarization with no open DB transaction.
+    final_status = "enriched"
     try:
-        async with worker_redis_ctx() as redis:
-            await acquire_gemini_slots(redis, 1, priority="background")
-        summary, categories, tags = await summarize_with_ai(
-            title, content, fallback_on_transient=False
-        )
-    except GeminiThrottled as exc:
-        if throttle_attempt < MAX_SUMMARY_THROTTLE_RETRIES:
-            await asyncio.to_thread(
-                summarize_article.apply_async,
-                (article_id, throttle_attempt + 1),
-                countdown=exc.retry_after or 60,
-            )
-            return "throttled"
-        logger.warning(
-            "Summary for %s exceeded max throttle retries (%d); using extractive fallback",
-            article_id,
-            MAX_SUMMARY_THROTTLE_RETRIES,
-        )
-        summary, categories, tags = extractive_summary(title, content)
-    except GeminiTransientError as exc:
-        if exc.is_daily_quota:
-            async with worker_redis_ctx() as redis:
-                await set_daily_quota_cooldown(redis, exc.retry_after or 900, scope="background")
+        if not settings.GEMINI_API_KEY:
+            logger.info("GEMINI_API_KEY is empty; using extractive fallback for article %s", article_id)
             summary, categories, tags = extractive_summary(title, content)
-        elif self.request.retries < self.max_retries:
-            countdown = (exc.retry_after or 30) + random.randint(2, 10)
-            raise self.retry(exc=exc, countdown=countdown)
+            final_status = "fallback"
+        elif not content or len(content) < 50:
+            summary, categories, tags = "No sufficient content to summarize.", ["News"], ["Tech"]
+            final_status = "fallback"
         else:
-            logger.warning("Summary for %s fell back to extractive after retries", article_id)
-            summary, categories, tags = extractive_summary(title, content)
+            try:
+                async with worker_redis_ctx() as redis:
+                    await acquire_gemini_slots(redis, 1, priority="background")
+                summary, categories, tags = await summarize_with_ai(
+                    title, content, fallback_on_transient=False
+                )
+            except GeminiThrottled as exc:
+                if exc.is_daily_quota:
+                    summary, categories, tags = extractive_summary(title, content)
+                    final_status = "fallback"
+                elif throttle_attempt < MAX_SUMMARY_THROTTLE_RETRIES:
+                    new_claim = utc_now()
+                    async with create_worker_session_ctx() as session:
+                        reclaimed = (
+                            await session.execute(
+                                _claimed_news(update(NewsArticle), aid, claimed_at)
+                                .values(queued_at=new_claim)
+                                .returning(NewsArticle.id)
+                            )
+                        ).scalar_one_or_none()
+                        await session.commit()
+                    if reclaimed is None:
+                        return "superseded"
+                    try:
+                        await asyncio.to_thread(
+                            summarize_article.apply_async,
+                            kwargs={
+                                "article_id": article_id,
+                                "claim": new_claim.isoformat(),
+                                "throttle_attempt": throttle_attempt + 1,
+                            },
+                            countdown=exc.retry_after or 60,
+                        )
+                    except Exception:
+                        await _end_news_claim(aid, new_claim, "raw")
+                        raise
+                    return "throttled"
+                else:
+                    logger.warning(
+                        "Summary for %s exceeded max throttle retries (%d); using extractive fallback",
+                        article_id,
+                        MAX_SUMMARY_THROTTLE_RETRIES,
+                    )
+                    summary, categories, tags = extractive_summary(title, content)
+                    final_status = "fallback"
+            except GeminiTransientError as exc:
+                if exc.is_daily_quota:
+                    async with worker_redis_ctx() as redis:
+                        await set_daily_quota_cooldown(redis, exc.retry_after or 900, scope="background")
+                    summary, categories, tags = extractive_summary(title, content)
+                    final_status = "fallback"
+                elif self.request.retries < self.max_retries:
+                    countdown = (exc.retry_after or 30) + random.randint(2, 10)
+                    raise self.retry(exc=exc, countdown=countdown)
+                else:
+                    logger.warning("Summary for %s fell back to extractive after retries", article_id)
+                    summary, categories, tags = extractive_summary(title, content)
+                    final_status = "fallback"
+            except (GeminiConfigError, GeminiTruncatedError) as exc:
+                logger.error("AI summary failed terminally for article %s: %s", article_id, exc)
+                failed_article = await _end_news_claim(aid, claimed_at, "failed")
+                if failed_article is not None:
+                    await _best_effort_publish_news(news_event_payload(failed_article, NEWS_KIND_FAILED))
+                raise
+            except Exception as exc:
+                logger.error("Unexpected error summarizing article %s: %s", article_id, exc)
+                if self.request.retries < self.max_retries:
+                    raise self.retry(exc=exc, countdown=30)
+                failed_article = await _end_news_claim(aid, claimed_at, "failed")
+                if failed_article is not None:
+                    await _best_effort_publish_news(news_event_payload(failed_article, NEWS_KIND_FAILED))
+                raise
 
-    # 3. Short write session.
+        # 3. Short conditional write session.
+        async with create_worker_session_ctx() as session:
+            updated_article = (
+                await session.execute(
+                    _claimed_news(update(NewsArticle), aid, claimed_at)
+                    .values(
+                        summary=summary,
+                        categories=categories,
+                        tags=tags,
+                        enriched_at=utc_now(),
+                        summary_status=final_status,
+                        queued_at=None,
+                    )
+                    .returning(NewsArticle)
+                )
+            ).scalar_one_or_none()
+            await session.commit()
+
+        if updated_article is None:
+            return "superseded"
+
+        await _best_effort_publish_news(news_event_payload(updated_article, NEWS_KIND_SUMMARIZED))
+        return final_status
+    except asyncio.CancelledError:
+        try:
+            await _end_news_claim(aid, claimed_at, "raw")
+        except Exception:
+            pass
+        raise
+
+
+@celery_app.task(
+    name="app.tasks.news_tasks.process_pending_news_summaries",
+    bind=True,
+    queue="ai",
+)
+def process_pending_news_summaries(self, batch_size: int = 5):
+    return run_async(_process_pending_news_summaries, self, batch_size)
+
+
+async def _process_pending_news_summaries(self, batch_size: int = 5):
+    """Reap stuck queued articles and claim today's raw articles for summarization."""
+    from sqlalchemy import func, or_, select, update
+    from app.models.news import NewsArticle
+    from app.core.database import create_worker_session_ctx
+    from app.tasks.job_tasks import _tasks_per_minute
+
+    now = utc_now()
+    today_start = utc_today_start()
+    stuck_cutoff = now - timedelta(minutes=STUCK_NEWS_AFTER_MINUTES)
+    capacity = max(1, round(_tasks_per_minute(settings.GEMINI_RATE_LIMIT) * NEWS_QUEUE_DEPTH_MINUTES))
+
     async with create_worker_session_ctx() as session:
-        article = await session.get(NewsArticle, aid)
-        if article is None or article.enriched_at is not None:
-            return "skipped"
-        article.summary = summary
-        article.categories = categories
-        article.tags = tags
-        article.enriched_at = utc_now()
-        session.add(article)
-        await session.commit()
-        await session.refresh(article)
+        reaped_rows = (
+            await session.execute(
+                update(NewsArticle)
+                .where(NewsArticle.summary_status == "queued")
+                .where(NewsArticle.enriched_at.is_(None))
+                .where(or_(NewsArticle.queued_at.is_(None), NewsArticle.queued_at < stuck_cutoff))
+                .values(summary_status="raw", queued_at=None)
+                .returning(NewsArticle.id)
+            )
+        ).fetchall()
+        reaped = len(reaped_rows)
 
-    await _best_effort_publish_news(news_event_payload(article, NEWS_KIND_SUMMARIZED))
-    return "summarized"
+        queued = (
+            await session.execute(
+                select(func.count())
+                .select_from(NewsArticle)
+                .where(NewsArticle.summary_status == "queued")
+                .where(NewsArticle.scraped_at >= today_start)
+            )
+        ).scalar_one()
+
+        limit = min(batch_size, capacity - queued)
+        if limit <= 0:
+            await session.commit()
+            return f"Reaped {reaped}; Queue full ({queued} queued)"
+
+        candidate_ids = (
+            await session.execute(
+                select(NewsArticle.id)
+                .where(NewsArticle.summary_status == "raw")
+                .where(NewsArticle.enriched_at.is_(None))
+                .where(NewsArticle.scraped_at >= today_start)
+                .order_by(NewsArticle.scraped_at.desc())
+                .limit(limit)
+                .with_for_update(skip_locked=True)
+            )
+        ).scalars().all()
+
+        if not candidate_ids:
+            await session.commit()
+            return f"Reaped {reaped}; No pending news"
+
+        claim_ts = utc_now()
+        claimed_ids = (
+            await session.execute(
+                update(NewsArticle)
+                .where(NewsArticle.id.in_(candidate_ids))
+                .values(summary_status="queued", queued_at=claim_ts)
+                .returning(NewsArticle.id)
+            )
+        ).scalars().all()
+        await session.commit()
+
+    claim_iso = as_utc(claim_ts).isoformat()
+    enqueued = 0
+    for aid in claimed_ids:
+        try:
+            await asyncio.to_thread(summarize_article.delay, str(aid), claim_iso)
+            enqueued += 1
+        except Exception as exc:
+            logger.warning("Failed to enqueue summary for %s: %s", aid, exc)
+            await _end_news_claim(aid, claim_ts, "raw")
+
+    if reaped or enqueued:
+        logger.info("News summary sweep: reaped=%d enqueued=%d", reaped, enqueued)
+    return f"Reaped {reaped}; Enqueued {enqueued} news summaries"
