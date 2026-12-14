@@ -56,7 +56,12 @@ export default function ArticleCard({ article }: { article: NewsArticle }) {
       <p className="font-sans text-body-medium text-on-surface-variant leading-relaxed line-clamp-3">
         {article.summary || "No summary available."}
       </p>
-      {!article.enriched_at && (
+      {!article.enriched_at && article.summary_status === "failed" && (
+        <p className="mt-2 font-mono text-label-small text-on-surface-variant">
+          AI summary unavailable
+        </p>
+      )}
+      {!article.enriched_at && article.summary_status !== "failed" && (
         <p className="mt-2 inline-flex items-center gap-1.5 font-mono text-label-small text-on-surface-variant">
           <Spinner size={12} /> Summary pending
         </p>

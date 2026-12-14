@@ -87,4 +87,55 @@ describe("NewsFeed", () => {
     await act(async () => {});
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
+
+  it("stops the spinner and polling when an article fails summarization", async () => {
+    vi.useFakeTimers();
+    try {
+      const failedArticle: NewsArticle = {
+        ...article,
+        id: "a-failed",
+        summary: "Fallback RSS snippet.",
+        enriched_at: null,
+        summary_status: "failed",
+      };
+      renderFeed([failedArticle]);
+
+      expect(screen.getByText("AI summary unavailable")).toBeInTheDocument();
+      expect(screen.queryByText(/summary pending/i)).not.toBeInTheDocument();
+
+      await act(async () => {
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(newsApi.list).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("backs off pending polling to 60s when an article is stale (> 5m)", async () => {
+    vi.useFakeTimers();
+    try {
+      const stalePending: NewsArticle = {
+        ...article,
+        id: "a-stale",
+        scraped_at: new Date(Date.now() - 10 * 60_000).toISOString(),
+        enriched_at: null,
+        summary_status: "queued",
+      };
+      renderFeed([stalePending]);
+
+      expect(screen.getByText(/summary pending/i)).toBeInTheDocument();
+      await act(async () => {
+        vi.advanceTimersByTime(15_000);
+      });
+      expect(newsApi.list).not.toHaveBeenCalled();
+
+      await act(async () => {
+        vi.advanceTimersByTime(45_000);
+      });
+      expect(newsApi.list).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -252,6 +252,8 @@ export const authApi = {
   },
 };
 
+export type NewsSummaryStatus = "raw" | "queued" | "enriched" | "fallback" | "failed";
+
 export interface NewsArticle {
   id: string;
   title: string | null;
@@ -264,10 +266,11 @@ export interface NewsArticle {
   tags: string[] | null;
   /** Null while the AI summary is queued; `summary` is the page's own blurb. */
   enriched_at: string | null;
+  summary_status?: NewsSummaryStatus | null;
 }
 
 export interface NewsEvent {
-  kind: "created" | "summarized" | "pruned";
+  kind: "created" | "summarized" | "failed" | "pruned";
   id?: string;
   title?: string | null;
   url?: string;
@@ -278,6 +281,7 @@ export interface NewsEvent {
   categories?: string[] | null;
   tags?: string[] | null;
   enriched_at?: string | null;
+  summary_status?: NewsSummaryStatus | null;
   count?: number;
 }
 
