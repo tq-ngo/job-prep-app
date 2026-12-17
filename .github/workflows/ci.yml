@@ -4,23 +4,27 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   backend:
     name: Backend tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: backend
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           # Match the python:3.11-slim runtime image.
@@ -37,7 +41,8 @@ jobs:
 
   backend-pg:
     name: Migrations & Postgres tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: backend
@@ -72,6 +77,8 @@ jobs:
       SECRET_KEY: ci-only-secret-key-that-is-at-least-32-chars
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -86,7 +93,8 @@ jobs:
 
   frontend:
     name: Frontend lint, types, tests & build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: frontend
@@ -94,6 +102,8 @@ jobs:
       NEXT_TELEMETRY_DISABLED: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -108,4 +118,17 @@ jobs:
       - run: npm test
       - name: WCAG contrast audit
         run: npm run check:contrast
+      - name: Workflow contract tests
+        run: node --test ../scripts/workflows.test.mjs
       - run: npm run build
+
+  workflows:
+    name: Lint GitHub Actions workflows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Lint workflows with actionlint
+        run: docker run --rm -v "$PWD:/repo:ro" --workdir /repo rhysd/actionlint:latest
