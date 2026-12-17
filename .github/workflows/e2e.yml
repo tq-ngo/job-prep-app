@@ -79,7 +79,7 @@ jobs:
         run: |
           uvicorn app.main:app --host 127.0.0.1 --port 8000 >/tmp/backend.log 2>&1 &
           # Wait for backend to be ready
-          for i in {1..30}; do
+          for _ in {1..30}; do
             if curl -fsS http://127.0.0.1:8000/readyz >/dev/null 2>&1; then
               echo "Backend is up!"
               exit 0
@@ -106,10 +106,12 @@ jobs:
 
       - name: Install frontend dependencies & Playwright
         working-directory: frontend
+        env:
+          CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
         run: |
           npm ci
           npm install --no-save @playwright/test@1.51.1
-          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
+          if [ "$CACHE_HIT" = "true" ]; then
             npx playwright install-deps chromium
           else
             npx playwright install --with-deps chromium

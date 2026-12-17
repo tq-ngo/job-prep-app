@@ -3,7 +3,7 @@ name: Docker build
 on:
   push:
     branches: [main]
-    paths: &docker_paths
+    paths:
       - "**/Dockerfile"
       - "**/.dockerignore"
       - "docker-compose*.yml"
@@ -12,7 +12,14 @@ on:
       - "infra/**"
       - ".github/workflows/docker.yml"
   pull_request:
-    paths: *docker_paths
+    paths:
+      - "**/Dockerfile"
+      - "**/.dockerignore"
+      - "docker-compose*.yml"
+      - "backend/requirements*.txt"
+      - "frontend/package*.json"
+      - "infra/**"
+      - ".github/workflows/docker.yml"
   schedule:
     # Weekly CVE scan of base images, OS packages, and application lockfiles.
     - cron: "0 6 * * 1"
