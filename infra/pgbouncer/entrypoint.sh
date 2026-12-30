@@ -12,7 +12,53 @@ PGBOUNCER_MAX_CLIENT_CONN="${PGBOUNCER_MAX_CLIENT_CONN:-200}"
 PGBOUNCER_DEFAULT_POOL_SIZE="${PGBOUNCER_DEFAULT_POOL_SIZE:-25}"
 PGBOUNCER_RESERVE_POOL_SIZE="${PGBOUNCER_RESERVE_POOL_SIZE:-5}"
 
-CONF_DIR="/tmp/pgbouncer"
+fail() {
+    printf 'pgbouncer-entrypoint: %s\n' "$1" >&2
+    exit 1
+}
+
+require_safe_ini_value() {
+    case "$2" in
+        ''|*[[:space:]]*|*'='*)
+            fail "$1 must be non-empty and must not contain whitespace or '=' characters"
+            ;;
+    esac
+}
+
+require_non_neg_int() {
+    case "$2" in
+        ''|*[!0-9]*) fail "$1 must be a non-negative integer (got '$2')" ;;
+    esac
+}
+
+require_pos_int() {
+    case "$2" in
+        ''|*[!0-9]*) fail "$1 must be a positive integer (got '$2')" ;;
+    esac
+    if [ "$2" -lt 1 ]; then
+        fail "$1 must be a positive integer (got '$2')"
+    fi
+}
+
+require_safe_ini_value "POSTGRES_DB" "${POSTGRES_DB}"
+require_safe_ini_value "POSTGRES_USER" "${POSTGRES_USER}"
+require_safe_ini_value "POSTGRES_HOST" "${POSTGRES_HOST}"
+
+case "${PGBOUNCER_POOL_MODE}" in
+    session|transaction|statement) ;;
+    *) fail "PGBOUNCER_POOL_MODE must be one of session, transaction, statement (got '${PGBOUNCER_POOL_MODE}')" ;;
+esac
+
+require_pos_int "POSTGRES_PORT" "${POSTGRES_PORT}"
+if [ "${POSTGRES_PORT}" -gt 65535 ]; then
+    fail "POSTGRES_PORT must be between 1 and 65535 (got '${POSTGRES_PORT}')"
+fi
+require_pos_int "PGBOUNCER_MAX_CLIENT_CONN" "${PGBOUNCER_MAX_CLIENT_CONN}"
+require_pos_int "PGBOUNCER_DEFAULT_POOL_SIZE" "${PGBOUNCER_DEFAULT_POOL_SIZE}"
+require_non_neg_int "PGBOUNCER_RESERVE_POOL_SIZE" "${PGBOUNCER_RESERVE_POOL_SIZE}"
+
+CONF_DIR="${PGBOUNCER_CONF_DIR:-/tmp/pgbouncer}"
+PGBOUNCER_BIN="${PGBOUNCER_BIN:-pgbouncer}"
 INI_FILE="${CONF_DIR}/pgbouncer.ini"
 USERLIST_FILE="${CONF_DIR}/userlist.txt"
 
@@ -54,4 +100,8 @@ log_disconnections = 0
 log_pooler_errors = 1
 EOF
 
-exec pgbouncer "${INI_FILE}"
+if [ "${1:-}" = "--render-only" ]; then
+    exit 0
+fi
+
+exec "${PGBOUNCER_BIN}" "${INI_FILE}"

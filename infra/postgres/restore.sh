@@ -18,28 +18,12 @@ if [[ ! -f "${DUMP_FILE}" ]]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck source=infra/postgres/common.sh
+source "${SCRIPT_DIR}/common.sh"
 
-if [[ -f "${ROOT_DIR}/.env" ]]; then
-  set -a
-  # shellcheck disable=SC1091
-  source "${ROOT_DIR}/.env"
-  set +a
-fi
+sha256_verify "${DUMP_FILE}"
 
-COMPOSE_FILE="${COMPOSE_FILE:-${ROOT_DIR}/docker-compose.yml}"
-POSTGRES_USER="${POSTGRES_USER:?POSTGRES_USER must be set}"
-POSTGRES_DB="${POSTGRES_DB:?POSTGRES_DB must be set}"
-
-if [[ -f "${DUMP_FILE}.sha256" ]]; then
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$(dirname "${DUMP_FILE}")" && sha256sum -c "$(basename "${DUMP_FILE}.sha256")")
-  elif command -v shasum >/dev/null 2>&1; then
-    (cd "$(dirname "${DUMP_FILE}")" && shasum -a 256 -c "$(basename "${DUMP_FILE}.sha256")")
-  fi
-fi
-
-docker compose -f "${COMPOSE_FILE}" exec -T postgres pg_restore --list < "${DUMP_FILE}" > /dev/null
+pg_exec pg_restore --list < "${DUMP_FILE}" > /dev/null
 
 if [[ "${CONFIRM}" != "--yes" ]]; then
   echo "Verified archive '${DUMP_FILE}'. Re-run with '--yes' to restore into '${POSTGRES_DB}'."
@@ -47,8 +31,7 @@ if [[ "${CONFIRM}" != "--yes" ]]; then
 fi
 
 echo "[restore] Restoring '${DUMP_FILE}' into '${POSTGRES_DB}'..."
-docker compose -f "${COMPOSE_FILE}" exec -T postgres \
-  pg_restore -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" \
+pg_exec pg_restore -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" \
   --clean --if-exists --no-owner --no-privileges --single-transaction \
   < "${DUMP_FILE}"
 echo "[restore] Done."
