@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -17,16 +17,17 @@ const user = (skills: string[] = ["react", "go"]): User => ({ id: 1, email: "stu
 
 function renderNavbar(initialUser: User | null = user()) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(
+  const tree = () => (
     <QueryClientProvider client={client}>
       <ThemeProvider>
         <AuthProvider initialUser={initialUser}>
           <DashboardNavbar />
         </AuthProvider>
       </ThemeProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
-  return { client, ue: userEvent.setup() };
+  const result = render(tree());
+  return { client, ue: userEvent.setup(), rerenderNavbar: () => result.rerender(tree()) };
 }
 
 beforeEach(() => {
@@ -104,5 +105,26 @@ describe("DashboardNavbar", () => {
     await ue.keyboard("{Escape}");
     expect(skillsBtn).toHaveAttribute("aria-expanded", "false");
     expect(skillsBtn).toHaveFocus();
+  });
+
+  it("dismisses an open popover on an outside pointerdown without churning document listeners on re-renders", async () => {
+    const { ue, rerenderNavbar } = renderNavbar();
+    const skillsBtn = screen.getByRole("button", { name: /skills\s*2/i });
+
+    await ue.click(skillsBtn);
+    expect(skillsBtn).toHaveAttribute("aria-expanded", "true");
+
+    const addSpy = vi.spyOn(document, "addEventListener");
+    const removeSpy = vi.spyOn(document, "removeEventListener");
+
+    rerenderNavbar();
+    rerenderNavbar();
+
+    expect(addSpy).not.toHaveBeenCalled();
+    expect(removeSpy).not.toHaveBeenCalled();
+
+    fireEvent.pointerDown(document.body);
+    expect(skillsBtn).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("region", { name: "Tracked skills" })).not.toBeInTheDocument();
   });
 });
