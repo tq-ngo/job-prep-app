@@ -12,6 +12,7 @@ describe("getJobSponsorship (src/lib/sponsorship.ts)", () => {
     ).toEqual({
       status: "no_sponsorship",
       label: "No Sponsorship",
+      badgeVariant: "no_sponsorship",
       isCitizenOnly: false,
       isF1Eligible: false,
     });
@@ -25,8 +26,23 @@ describe("getJobSponsorship (src/lib/sponsorship.ts)", () => {
     ).toEqual({
       status: "citizenship",
       label: "US Citizen Required",
+      badgeVariant: "citizenship",
       isCitizenOnly: true,
       isF1Eligible: false,
+    });
+
+    expect(
+      getJobSponsorship({
+        title: "SWE Intern",
+        sponsorship_status: "h1b",
+        sponsorship_label: null,
+      }),
+    ).toEqual({
+      status: "sponsorship_available",
+      label: "Sponsorship Available",
+      badgeVariant: "sponsorship",
+      isCitizenOnly: false,
+      isF1Eligible: true,
     });
   });
 
@@ -39,6 +55,7 @@ describe("getJobSponsorship (src/lib/sponsorship.ts)", () => {
     ).toEqual({
       status: "no_sponsorship",
       label: "No Sponsorship",
+      badgeVariant: "no_sponsorship",
       isCitizenOnly: false,
       isF1Eligible: false,
     });
