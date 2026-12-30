@@ -2,8 +2,7 @@
 
 import type { MouseEvent } from "react";
 import type { JobSummary } from "@/lib/api";
-import { formatLocation, formatPay, formatPostedAgo } from "@/lib/format";
-import { getJobSponsorship } from "@/lib/sponsorship";
+import { formatPostedAgo, getJobDisplayMeta } from "@/lib/format";
 import Badge from "@/components/ui/Badge";
 import { cn } from "@/components/ui/cn";
 import CompanyAvatar from "./CompanyAvatar";
@@ -35,8 +34,9 @@ export default function JobListItem({
   onPrefetch,
 }: JobListItemProps) {
   const skills = job.skills?.slice(0, 3) ?? [];
-  const sponsorship = getJobSponsorship(job);
-  const pay = formatPay(job);
+  const { pay, location, showRemoteBadge, sponsorship } = getJobDisplayMeta(job, {
+    locationFallback: "—",
+  });
 
   const handleClick = (e: MouseEvent<HTMLAnchorElement>) => {
     // Let the browser handle new-tab/new-window gestures.
@@ -91,22 +91,14 @@ export default function JobListItem({
             {job.company}
           </p>
           <p className={cn("text-body-small truncate", isActive ? "text-on-secondary-container" : "text-on-surface-variant")}>
-            {formatLocation(job, "—")}
+            {location}
           </p>
 
-          {(job.is_remote || sponsorship?.label) && (
+          {(showRemoteBadge || sponsorship) && (
             <p className="mt-2 flex flex-wrap items-center gap-1.5">
-              {job.is_remote && job.location && <Badge variant="remote">Remote</Badge>}
-              {sponsorship?.label && (
-                <Badge
-                  variant={
-                    sponsorship.status === "citizenship"
-                      ? "citizenship"
-                      : sponsorship.status === "no_sponsorship"
-                        ? "no_sponsorship"
-                        : "sponsorship"
-                  }
-                >
+              {showRemoteBadge && <Badge variant="remote">Remote</Badge>}
+              {sponsorship && (
+                <Badge variant={sponsorship.badgeVariant}>
                   {sponsorship.label}
                 </Badge>
               )}
