@@ -404,22 +404,26 @@ describe("JobFeed selection", () => {
     expect(pushSpy).not.toHaveBeenCalled();
   });
 
-  it("moves focus to the job title on mobile and goes Back to the list", async () => {
+  it("moves focus to the job title on mobile and restores scroll and focus on Back", async () => {
     const back = vi.spyOn(window.history, "back").mockImplementation(() => {
       realReplace(null, "", "/jobs");
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
+    Object.defineProperty(window, "scrollY", { value: 240, configurable: true });
     renderFeed();
     const user = userEvent.setup();
 
     await user.click(link(/Frontend Intern/));
     const title = screen.getByRole("heading", { level: 2, name: "Frontend Intern" });
     await waitFor(() => expect(title).toHaveFocus());
+    expect(window.scrollTo).toHaveBeenCalledWith({ top: 0 });
 
     await user.click(screen.getByRole("button", { name: /back to results/i }));
     expect(back).toHaveBeenCalled();
     expect(window.location.search).toBe("");
+    expect(window.scrollTo).toHaveBeenCalledWith({ top: 240 });
     await waitFor(() => expect(link(/Frontend Intern/)).toHaveFocus());
+    Object.defineProperty(window, "scrollY", { value: 0, configurable: true });
   });
 
   it("pushes the list to history on Back from a deep link so hardware back stays within the app", async () => {
@@ -480,11 +484,20 @@ describe("JobFeed keyboard", () => {
     await waitFor(() => expect(title).toHaveFocus());
   });
 
-  it("leaves focus on the list when a row is clicked with the mouse on desktop", async () => {
+  it("leaves focus on the list when a row is clicked with the mouse on desktop, even after a keyboard open", async () => {
     setViewport(true);
     renderFeed();
+    const user = userEvent.setup();
 
-    await userEvent.setup().click(link(/Frontend Intern/));
-    expect(screen.getByRole("heading", { level: 2, name: "Frontend Intern" })).not.toHaveFocus();
+    link(/Frontend Intern/).focus();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(screen.getByRole("heading", { level: 2, name: "Frontend Intern" })).toHaveFocus());
+
+    await user.click(link(/Backend Intern/));
+    expect(screen.getByRole("heading", { level: 2, name: "Backend Intern" })).not.toHaveFocus();
+
+    link(/Frontend Intern/).focus();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(screen.getByRole("heading", { level: 2, name: "Frontend Intern" })).toHaveFocus());
   });
 });

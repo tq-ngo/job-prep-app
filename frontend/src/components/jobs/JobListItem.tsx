@@ -1,6 +1,6 @@
 "use client";
 
-import type { MouseEvent } from "react";
+import type { MouseEvent, Ref } from "react";
 import type { JobSummary } from "@/lib/api";
 import { formatPostedAgo, getJobDisplayMeta } from "@/lib/format";
 import Badge from "@/components/ui/Badge";
@@ -18,6 +18,7 @@ interface JobListItemProps {
   tabbable: boolean;
   onSelect: (job: JobSummary, e: MouseEvent<HTMLAnchorElement>) => void;
   onPrefetch: (id: string) => void;
+  linkRef?: Ref<HTMLAnchorElement>;
 }
 
 /**
@@ -32,6 +33,7 @@ export default function JobListItem({
   tabbable,
   onSelect,
   onPrefetch,
+  linkRef,
 }: JobListItemProps) {
   const skills = job.skills?.slice(0, 3) ?? [];
   const { pay, location, showRemoteBadge, sponsorship } = getJobDisplayMeta(job, {
@@ -50,9 +52,9 @@ export default function JobListItem({
   return (
     <li>
       <a
+        ref={linkRef}
         href={href}
         data-job-link
-        data-job-id={job.id}
         tabIndex={tabbable ? 0 : -1}
         aria-current={isActive ? "true" : undefined}
         onClick={handleClick}
