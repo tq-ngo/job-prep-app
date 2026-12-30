@@ -23,12 +23,13 @@ Security properties implemented here:
                       minted for some other authorization request can't be
                       replayed into this callback
 """
+import asyncio
 import base64
 import hashlib
 import json
 import logging
 import secrets
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Protocol, Tuple
 from urllib.parse import urlencode
 
 import httpx
@@ -36,6 +37,10 @@ from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
 
 from app.config import settings
+from app.core.auth_cookies import (
+    OAUTH_BINDING_COOKIE as BINDING_COOKIE,
+    OAUTH_BINDING_COOKIE_PATH as BINDING_COOKIE_PATH,
+)
 from app.core.redis import get_redis_pool
 
 logger = logging.getLogger(__name__)
@@ -46,20 +51,32 @@ TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
 _STATE_PREFIX = "oauth:state:"
 _STATE_TTL_SECONDS = 600  # 10 minutes to complete the round trip
 
-BINDING_COOKIE = "oauth_binding"
-# Sent only to the callback, never to the rest of the API.
-BINDING_COOKIE_PATH = "/api/v1/auth/google"
-
 
 class OAuthError(Exception):
     """Raised when the OAuth exchange fails or a response can't be trusted."""
+
+
+class GoogleOAuthAdapter(Protocol):
+    """External Google OAuth seam for code exchange and ID token verification."""
+
+    async def exchange_code(self, code: str, code_verifier: str) -> Dict[str, Any]: ...
+
+    async def verify_id_token(
+        self, raw_id_token: str, expected_nonce: Optional[str] = None
+    ) -> Dict[str, Any]: ...
 
 
 def _b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-async def build_authorization_url(next_path: str = "/jobs") -> Tuple[str, str]:
+async def _resolve_redis(redis: Optional[Any]) -> Any:
+    return redis if redis is not None else await get_redis_pool()
+
+
+async def build_authorization_url(
+    next_path: str = "/jobs", *, redis: Optional[Any] = None
+) -> Tuple[str, str]:
     """
     Create the Google consent URL and stash state + PKCE verifier in Redis.
 
@@ -67,7 +84,7 @@ async def build_authorization_url(next_path: str = "/jobs") -> Tuple[str, str]:
     exactly once; Redis DEL on read makes replay impossible.
 
     Returns (url, binding). The caller must set `binding` as the
-    BINDING_COOKIE on the response that redirects to Google.
+    OAUTH_BINDING_COOKIE on the response that redirects to Google.
     """
     state = _b64url(secrets.token_bytes(32))
     nonce = _b64url(secrets.token_bytes(32))
@@ -75,8 +92,8 @@ async def build_authorization_url(next_path: str = "/jobs") -> Tuple[str, str]:
     code_verifier = _b64url(secrets.token_bytes(64))
     code_challenge = _b64url(hashlib.sha256(code_verifier.encode()).digest())
 
-    redis = await get_redis_pool()
-    await redis.setex(
+    client = await _resolve_redis(redis)
+    await client.setex(
         f"{_STATE_PREFIX}{state}",
         _STATE_TTL_SECONDS,
         json.dumps({
@@ -102,7 +119,9 @@ async def build_authorization_url(next_path: str = "/jobs") -> Tuple[str, str]:
     return f"{AUTH_ENDPOINT}?{urlencode(params)}", binding
 
 
-async def consume_state(state: str, binding: Optional[str]) -> Dict[str, Any]:
+async def consume_state(
+    state: str, binding: Optional[str], *, redis: Optional[Any] = None
+) -> Dict[str, Any]:
     """
     Atomically fetch-and-delete the stored state, then check it belongs to
     this browser. Raises if unknown, expired, or started elsewhere.
@@ -112,12 +131,12 @@ async def consume_state(state: str, binding: Optional[str]) -> Dict[str, Any]:
     """
     if not state:
         raise OAuthError("Missing state parameter")
-    redis = await get_redis_pool()
+    client = await _resolve_redis(redis)
     key = f"{_STATE_PREFIX}{state}"
     # GETDEL is a single atomic command. A separate GET then DEL let two
     # concurrent callbacks carrying the same state both read it before
     # either deleted it.
-    raw = await redis.getdel(key)
+    raw = await client.getdel(key)
     if raw is None:
         # Unknown, expired, or already used -> treat as CSRF / replay.
         raise OAuthError("Invalid or expired state parameter")
@@ -187,3 +206,23 @@ def verify_id_token(raw_id_token: str, expected_nonce: Optional[str] = None) -> 
     if not claims.get("sub"):
         raise OAuthError("id_token contains no subject")
     return claims
+
+
+class DefaultGoogleOAuthAdapter:
+    """Production Google OAuth adapter backed by httpx and google-auth."""
+
+    async def exchange_code(self, code: str, code_verifier: str) -> Dict[str, Any]:
+        return await exchange_code(code, code_verifier)
+
+    async def verify_id_token(
+        self, raw_id_token: str, expected_nonce: Optional[str] = None
+    ) -> Dict[str, Any]:
+        return await asyncio.to_thread(verify_id_token, raw_id_token, expected_nonce)
+
+
+_DEFAULT_OAUTH_ADAPTER = DefaultGoogleOAuthAdapter()
+
+
+def get_google_oauth_adapter() -> GoogleOAuthAdapter:
+    """FastAPI dependency returning the Google OAuth adapter."""
+    return _DEFAULT_OAUTH_ADAPTER

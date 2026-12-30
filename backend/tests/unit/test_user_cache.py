@@ -3,7 +3,7 @@ import json
 import pytest
 
 from app.config import settings
-from app.core.auth_cookies import deny_token, revoke_family
+from app.core.session_auth import deny_token, revoke_family
 from app.core.user_cache import (
     check_revocation_and_get_profile,
     get_cached_user_profile,
@@ -93,15 +93,16 @@ async def test_check_revocation_and_get_profile_pipeline(fake_redis):
     assert profile.id == 42
 
     # Revoking the token jti blocks access even with a warm profile cache.
-    await deny_token("jti-1", 60)
-    is_revoked, profile = await check_revocation_and_get_profile(payload)
+    await deny_token("jti-1", 60, redis=fake_redis)
+    is_revoked, profile = await check_revocation_and_get_profile(payload, redis=fake_redis)
     assert is_revoked is True
     assert profile is None
 
     # Revoking the token family also blocks a fresh jti.
-    await revoke_family("fam-1", 60)
+    await revoke_family("fam-1", 60, redis=fake_redis)
     is_revoked, profile = await check_revocation_and_get_profile(
-        {"sub": user.email, "jti": "jti-2", "fam": "fam-1"}
+        {"sub": user.email, "jti": "jti-2", "fam": "fam-1"},
+        redis=fake_redis,
     )
     assert is_revoked is True
     assert profile is None

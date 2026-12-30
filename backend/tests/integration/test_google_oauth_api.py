@@ -1,3 +1,4 @@
+from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -5,8 +6,23 @@ from httpx import AsyncClient
 from sqlmodel import select
 
 from app.config import settings
-from app.core.google_oauth import BINDING_COOKIE
+from app.core.auth_cookies import OAUTH_BINDING_COOKIE
+from app.core.google_oauth import get_google_oauth_adapter
+from app.main import app
 from app.models.users import User
+
+
+class _FakeGoogleOAuthAdapter:
+    def __init__(self, claims: Dict[str, Any]) -> None:
+        self._claims = claims
+
+    async def exchange_code(self, code: str, code_verifier: str) -> Dict[str, Any]:
+        return {"id_token": "signed-by-google"}
+
+    async def verify_id_token(
+        self, raw_id_token: str, expected_nonce: Optional[str] = None
+    ) -> Dict[str, Any]:
+        return dict(self._claims)
 
 
 @pytest.fixture(autouse=True)
@@ -16,25 +32,19 @@ def google_configured(monkeypatch):
 
 
 @pytest.fixture
-def google_returns(monkeypatch):
-    """Stub the token exchange and id_token check with fixed claims."""
-    claims = {}
-
-    async def fake_exchange(code, verifier):
-        return {"id_token": "signed-by-google"}
-
-    def fake_verify(raw, nonce):
-        return dict(claims)
-
-    monkeypatch.setattr("app.api.v1.auth.exchange_code", fake_exchange)
-    monkeypatch.setattr("app.api.v1.auth.verify_id_token", fake_verify)
-    return claims
+def google_returns(client: AsyncClient):
+    """Inject a fake Google OAuth adapter via FastAPI dependency overrides."""
+    claims: Dict[str, Any] = {}
+    adapter = _FakeGoogleOAuthAdapter(claims)
+    app.dependency_overrides[get_google_oauth_adapter] = lambda: adapter
+    yield claims
+    app.dependency_overrides.pop(get_google_oauth_adapter, None)
 
 
 async def _start_flow(client: AsyncClient) -> str:
     res = await client.get("/api/v1/auth/google/login", params={"next": "/news"})
     assert res.status_code == 307
-    assert BINDING_COOKIE in res.cookies
+    assert OAUTH_BINDING_COOKIE in res.cookies
     return parse_qs(urlparse(res.headers["location"]).query)["state"][0]
 
 
@@ -93,7 +103,7 @@ async def test_callback_from_another_browser_is_rejected(
     assert "access_token" not in res.cookies
 
     # And the state was consumed, so the real browser can't reuse it either.
-    client.cookies.set(BINDING_COOKIE, "forged-value")
+    client.cookies.set(OAUTH_BINDING_COOKIE, "forged-value")
     res = await client.get("/api/v1/auth/google/callback", params={"state": state, "code": "c"})
     assert res.headers["location"].endswith("/login?error=oauth_failed")
 
