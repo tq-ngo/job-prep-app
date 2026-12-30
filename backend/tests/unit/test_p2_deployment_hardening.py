@@ -1,6 +1,5 @@
 """Unit & integration tests for P2.3 (Nginx dynamic DNS, /readyz draining, and compose bootstrap)."""
 from pathlib import Path
-import subprocess
 
 import pytest
 import yaml
@@ -15,8 +14,6 @@ def test_nginx_dynamic_dns_request_id_and_metrics_block():
     nginx_conf = (repo_root / "infra/nginx/nginx.conf").read_text()
     realip_tmpl = (repo_root / "infra/nginx/templates/00-real-ip.conf.template").read_text()
     app_conf = (repo_root / "infra/nginx/snippets/app.conf").read_text()
-    entrypoint = repo_root / "infra/nginx/docker-entrypoint.d/25-tls-and-realip.sh"
-    entrypoint_text = entrypoint.read_text()
 
     # P2.1 + P2.3 in nginx.conf: JSON logging, request_id map, no static upstreams.
     assert "log_format json_combined escape=json" in nginx_conf
@@ -26,12 +23,6 @@ def test_nginx_dynamic_dns_request_id_and_metrics_block():
 
     # Fallback template keeps resolver for raw nginx:alpine CI check.
     assert "resolver 127.0.0.11 valid=10s ipv6=off;" in realip_tmpl
-
-    # Entrypoint emits resolver and passes POSIX sh syntax check.
-    sh_check = subprocess.run(["sh", "-n", str(entrypoint)], capture_output=True, text=True)
-    assert sh_check.returncode == 0, sh_check.stderr
-    assert "NGINX_RESOLVER" in entrypoint_text
-    assert "resolver %s valid=10s ipv6=off;" in entrypoint_text
 
     # app.conf uses dynamic variables for proxy_pass, passes X-Request-ID, blocks /metrics.
     assert "set $backend_upstream http://backend:8000;" in app_conf

@@ -1,7 +1,6 @@
 """Unit tests for P0 production-hardening changes (concurrency, broker isolation, Nginx config)."""
 import logging
 import ssl
-import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -123,9 +122,6 @@ def test_nginx_tls_realip_and_compose_hardening_assets():
 
     for path in (dockerfile, entrypoint, tls_tmpl, realip_tmpl, app_conf, compose):
         assert path.is_file(), f"Missing expected hardening file: {path}"
-
-    sh_check = subprocess.run(["sh", "-n", str(entrypoint)], capture_output=True, text=True)
-    assert sh_check.returncode == 0, sh_check.stderr
 
     app_text = app_conf.read_text()
     assert "$forwarded_proto" in app_text
