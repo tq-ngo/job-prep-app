@@ -100,7 +100,7 @@ async def test_bfs_crawler_closes_session_before_http_fetch(monkeypatch):
 
     async def _fake_fetch(url):
         events.append(("fetch", url))
-        return MagicMock(text="<html><body><article><p>Valid article body content long enough.</p></article></body></html>")
+        return "<html><body><article><p>Valid article body content long enough.</p></article></body></html>"
 
     async def _fake_is_seen(url, session):
         events.append("is_seen")
@@ -113,7 +113,7 @@ async def test_bfs_crawler_closes_session_before_http_fetch(monkeypatch):
         events.append("save_article")
 
     monkeypatch.setattr("app.scraping.bfs_crawler.create_worker_session_ctx", lambda: _Ctx())
-    monkeypatch.setattr("app.scraping.bfs_crawler.http_scraper.fetch", _fake_fetch)
+    monkeypatch.setattr("app.scraping.bfs_crawler.http_scraper.fetch_page", _fake_fetch)
     monkeypatch.setattr("app.scraping.bfs_crawler.dedup_engine.is_seen", _fake_is_seen)
     monkeypatch.setattr("app.scraping.bfs_crawler.dedup_engine.mark_seen", _fake_mark_seen)
     monkeypatch.setattr(BFSNewsCrawler, "_save_article", _fake_save)

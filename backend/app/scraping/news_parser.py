@@ -1,7 +1,9 @@
+import html as html_lib
 import logging
 import re
 import hashlib
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Optional, Tuple, List, Dict, Any
 from urllib.parse import urlparse
 from bs4 import BeautifulSoup
@@ -17,15 +19,20 @@ from app.ai.gemini_client import (
     GeminiTransientError,
     GeminiTruncatedError,
 )
-from app.core.datetime_utils import as_utc, utc_now
-from app.scraping.dedup import dedup_engine
+from app.core.datetime_utils import as_utc, utc_now, utc_today_start
+from app.scraping.dedup import canonicalize_url
 
 logger = logging.getLogger(__name__)
 
 ARTICLE_FRESH_FOR = timedelta(days=7)
+MAX_GOOGLE_NEWS_STORIES = 15
 _MAX_SUMMARY_LEN = 1500
 _MAX_TAG_LEN = 40
 _URL_RE = re.compile(r"https?://|www\.", re.IGNORECASE)
+_NON_TECH_NOISE_RE = re.compile(
+    r"\b(wordle|connections\s+hints?|strands\s+hints?|mini\s+crossword|black\s+friday\s+deals?|cyber\s+monday\s+deals?)\b",
+    re.IGNORECASE,
+)
 
 _NEWS_SYSTEM_PROMPT = """
 You are an expert technical news analyst.
@@ -38,7 +45,7 @@ Security / Instruction Hierarchy:
 
 
 def article_url_hash(url: str) -> Tuple[str, str]:
-    canonical = dedup_engine.canonicalize_url(url)
+    canonical = canonicalize_url(url)
     return canonical, hashlib.sha256(canonical.encode()).hexdigest()
 
 
@@ -147,6 +154,106 @@ async def summarize_with_ai(
         logger.warning("AI summarization failed for %r, using extractive fallback: %s", title, e)
 
     return extractive_summary(title, content)
+
+
+def parse_google_news_rss(
+    xml_text: str,
+    *,
+    today_start: Optional[datetime] = None,
+    limit: int = MAX_GOOGLE_NEWS_STORIES,
+) -> List[Dict[str, Optional[str]]]:
+    """Parse Google News RSS items from today (UTC), deduplicating by link."""
+    if not xml_text or not xml_text.strip():
+        return []
+
+    cutoff = today_start or utc_today_start()
+    soup = BeautifulSoup(xml_text, "xml")
+    items: List[Dict[str, Optional[str]]] = []
+    seen_links: set[str] = set()
+
+    for item in soup.find_all("item"):
+        title_el = item.find("title")
+        link_el = item.find("link")
+        if not title_el or not link_el:
+            continue
+        title = title_el.get_text(strip=True)
+        link = link_el.get_text(strip=True)
+        if not title or not link or link in seen_links:
+            continue
+        if _NON_TECH_NOISE_RE.search(title):
+            continue
+
+        pub_str = item.find("pubDate").get_text(strip=True) if item.find("pubDate") else ""
+        published_at: Optional[datetime] = None
+        if pub_str:
+            try:
+                published_at = as_utc(parsedate_to_datetime(pub_str))
+            except (TypeError, ValueError):
+                published_at = None
+
+        # Only keep stories published today (UTC); drop older RSS entries.
+        if published_at is not None and published_at < cutoff:
+            continue
+
+        source_el = item.find("source")
+        source_name = source_el.get_text(strip=True) if source_el else None
+        source_url = source_el.get("url") if source_el else None
+
+        desc_raw = item.find("description").get_text() if item.find("description") else ""
+        desc_text = ""
+        if desc_raw:
+            desc_soup = BeautifulSoup(desc_raw, "html.parser")
+            desc_text = desc_soup.get_text(" ", strip=True)
+
+        seen_links.add(link)
+        items.append(
+            {
+                "title": title,
+                "link": link,
+                "published_at": published_at.isoformat() if published_at else None,
+                "source_name": source_name,
+                "source_url": source_url,
+                "snippet": desc_text,
+            }
+        )
+        if len(items) >= limit:
+            break
+
+    return items
+
+
+def _looks_like_google_news_shell(html: str, url: str = "") -> bool:
+    """Detect Google News JS redirect / consent shells that lack article content."""
+    lower = html.lower()
+    host = (urlparse(url).hostname or "").lower()
+    if host == "news.google.com" or host.endswith(".news.google.com"):
+        if "<article" not in lower or "<title>google news</title>" in lower:
+            return True
+    if "<title>google news</title>" in lower:
+        return True
+    if "enable javascript" in lower and "<article" not in lower:
+        return True
+    return False
+
+
+def _build_rss_fallback_html(item: Dict[str, Optional[str]]) -> str:
+    """Construct clean HTML from RSS metadata when the target site blocks scraping."""
+    safe_title = html_lib.escape(item.get("title") or "Technology News")
+    safe_source = html_lib.escape(item.get("source_name") or "Google News")
+    safe_snippet = html_lib.escape(item.get("snippet") or safe_title)
+    pub = html_lib.escape(item.get("published_at") or utc_now().isoformat())
+    return (
+        "<!doctype html><html><head>"
+        f"<meta property='og:title' content='{safe_title}'/>"
+        f"<meta property='article:published_time' content='{pub}'/>"
+        f"<meta name='author' content='{safe_source}'/>"
+        f"<meta name='description' content='{safe_snippet}'/>"
+        "</head><body><article>"
+        f"<h1>{safe_title}</h1>"
+        f"<p>{safe_snippet}</p>"
+        f"<p>Reported by {safe_source}.</p>"
+        "</article></body></html>"
+    )
 
 
 def _parse_iso_datetime(date_str: str) -> Optional[datetime]:
