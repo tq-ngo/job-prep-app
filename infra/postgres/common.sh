@@ -29,16 +29,20 @@ pg_exec() {
   fi
 }
 
+_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$@"
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$@"
+  fi
+}
+
 sha256_write() {
   local target="$1"
   local dir base
   dir="$(dirname "${target}")"
   base="$(basename "${target}")"
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "${dir}" && sha256sum "${base}") > "${target}.sha256"
-  elif command -v shasum >/dev/null 2>&1; then
-    (cd "${dir}" && shasum -a 256 "${base}") > "${target}.sha256"
-  fi
+  (cd "${dir}" && _sha256 "${base}") > "${target}.sha256"
 }
 
 sha256_verify() {
@@ -50,9 +54,5 @@ sha256_verify() {
   local dir base
   dir="$(dirname "${checksum_file}")"
   base="$(basename "${checksum_file}")"
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "${dir}" && sha256sum -c "${base}")
-  elif command -v shasum >/dev/null 2>&1; then
-    (cd "${dir}" && shasum -a 256 -c "${base}")
-  fi
+  (cd "${dir}" && _sha256 -c "${base}")
 }
