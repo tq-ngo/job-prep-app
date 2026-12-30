@@ -1,11 +1,15 @@
 #!/bin/sh
 set -eu
 
-REALIP_CONF="/etc/nginx/conf.d/00-real-ip.conf"
-DEFAULT_CONF="/etc/nginx/conf.d/default.conf"
-TLS_TEMPLATE="/etc/nginx/tls.conf.template"
-CERT_FILE="/etc/nginx/certs/fullchain.pem"
-KEY_FILE="/etc/nginx/certs/privkey.pem"
+CONF_DIR="${NGINX_CONF_DIR:-/etc/nginx/conf.d}"
+CERT_DIR="${NGINX_CERT_DIR:-/etc/nginx/certs}"
+TLS_TEMPLATE="${NGINX_TLS_TEMPLATE:-/etc/nginx/tls.conf.template}"
+RESOLV_CONF="${NGINX_RESOLV_CONF:-/etc/resolv.conf}"
+
+REALIP_CONF="$CONF_DIR/00-real-ip.conf"
+DEFAULT_CONF="$CONF_DIR/default.conf"
+CERT_FILE="$CERT_DIR/fullchain.pem"
+KEY_FILE="$CERT_DIR/privkey.pem"
 
 REAL_IP_HEADER="${REAL_IP_HEADER:-X-Forwarded-For}"
 if ! printf '%s' "$REAL_IP_HEADER" | grep -Eq '^[A-Za-z0-9-]+$'; then
@@ -15,7 +19,7 @@ fi
 
 RESOLVER_RAW="${NGINX_RESOLVER:-127.0.0.11}"
 if [ "$RESOLVER_RAW" = "auto" ]; then
-    AUTO_NS=$(awk '/^nameserver[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/{print $2; exit}' /etc/resolv.conf 2>/dev/null || true)
+    AUTO_NS=$(awk '/^nameserver[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/{print $2; exit}' "$RESOLV_CONF" 2>/dev/null || true)
     RESOLVER_RAW="${AUTO_NS:-127.0.0.11}"
 fi
 RESOLVER_SERVERS=""
@@ -83,9 +87,9 @@ case "$TLS_MODE" in
         if [ -r "$CERT_FILE" ] && [ -r "$KEY_FILE" ]; then
             USE_TLS="true"
         elif [ -e "$CERT_FILE" ] || [ -e "$KEY_FILE" ]; then
-            echo "WARNING: Incomplete TLS cert pair in /etc/nginx/certs; falling back to HTTP :80." >&2
+            echo "WARNING: Incomplete TLS cert pair in $CERT_DIR; falling back to HTTP :80." >&2
         else
-            echo "nginx: TLS certs not found in /etc/nginx/certs; serving HTTP on :80 (set NGINX_TLS_ENABLED=true to require TLS)." >&2
+            echo "nginx: TLS certs not found in $CERT_DIR; serving HTTP on :80 (set NGINX_TLS_ENABLED=true to require TLS)." >&2
         fi
         ;;
     false|0|no|"")
