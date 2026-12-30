@@ -12,7 +12,7 @@ from fastapi.encoders import jsonable_encoder
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
-from app.core.redis import get_redis_pool
+from app.core import redis as core_redis
 
 logger = logging.getLogger(__name__)
 
@@ -131,7 +131,7 @@ class IdempotencyGuard:
 
         try:
             if self._redis is None:
-                self._redis = await get_redis_pool()
+                self._redis = await core_redis.get_redis_pool()
             for _ in range(2):
                 acquired = await self._redis.set(
                     self._redis_key,

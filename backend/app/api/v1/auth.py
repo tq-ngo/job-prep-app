@@ -34,8 +34,7 @@ from app.core.google_oauth import (
     get_google_oauth_adapter,
 )
 from app.core.rate_limit import limiter
-# Legacy get_redis_pool import retained for expand-contract until Ticket 07 removes conftest monkeypatches.
-from app.core.redis import get_cache_redis, get_redis_pool, get_state_redis  # noqa: F401
+from app.core.redis import get_cache_redis, get_state_redis
 from app.core.security import (
     get_password_hash,
     get_password_hash_async,

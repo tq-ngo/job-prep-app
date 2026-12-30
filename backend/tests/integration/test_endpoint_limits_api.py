@@ -129,13 +129,17 @@ async def test_semantic_search_applies_shared_job_filters(client: AsyncClient, a
 
 
 @pytest.mark.unit
-async def test_query_embeddings_are_cached(gemini_key):
+async def test_query_embeddings_are_cached(gemini_key, fake_redis):
     from app.api.v1.search import _query_embedding
 
     embed = AsyncMock(return_value=[0.1, 0.2])
     with patch("app.api.v1.search.generate_embedding", new=embed):
-        first = await _query_embedding("React  Frontend")
-        second = await _query_embedding("react frontend")  # same after normalizing
+        first = await _query_embedding(
+            "React  Frontend", cache_redis=fake_redis, state_redis=fake_redis
+        )
+        second = await _query_embedding(
+            "react frontend", cache_redis=fake_redis, state_redis=fake_redis
+        )  # same after normalizing
 
     assert first == second == [0.1, 0.2]
     embed.assert_awaited_once_with("react frontend", task_type="RETRIEVAL_QUERY")

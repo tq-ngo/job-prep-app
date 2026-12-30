@@ -21,7 +21,7 @@ from app.core.job_catalog import (
     suggest_skills,
 )
 from app.core.rate_limit import limiter
-from app.core.redis import get_cache_redis
+from app.core.redis import get_cache_redis, get_state_redis
 from app.core.task_ops import dispatch_idempotent, enqueue_owned_tasks, status_url_for
 from app.models.job import Job
 from app.models.users import User
@@ -95,6 +95,7 @@ async def trigger_scrape(
     response: Response,
     source: str,
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    state_redis=Depends(get_state_redis),
     current_user: User = Depends(require_admin),
     _: None = Depends(require_csrf),
 ):
@@ -119,7 +120,7 @@ async def trigger_scrape(
                 (lambda fn=task_map[s], s_name=s: fn.delay(linkedin_url) if s_name == "linkedin" else fn.delay())
                 for s in ordered_sources
             ]
-            ids = await enqueue_owned_tasks(calls, user_id=current_user.id)
+            ids = await enqueue_owned_tasks(calls, user_id=current_user.id, redis=state_redis)
             task_entries = [{"source": s, "task_id": tid} for s, tid in zip(ordered_sources, ids)]
             combined_task_id = ",".join(ids)
             status_url = status_url_for(ids)
@@ -136,7 +137,7 @@ async def trigger_scrape(
             if source == "linkedin"
             else (lambda: task_map[source].delay())
         )
-        (tid,) = await enqueue_owned_tasks([call], user_id=current_user.id)
+        (tid,) = await enqueue_owned_tasks([call], user_id=current_user.id, redis=state_redis)
         status_url = status_url_for(tid)
         return {
             "status": "accepted",
@@ -152,6 +153,7 @@ async def trigger_scrape(
         idempotency_key=idempotency_key,
         fingerprint_payload={"source": source},
         dispatch_and_build=_dispatch,
+        redis=state_redis,
     )
 
 
@@ -191,6 +193,7 @@ async def retry_failed_jobs(
     response: Response,
     payload: FailedJobsRetryRequest = Body(default_factory=FailedJobsRetryRequest),
     session: AsyncSession = Depends(get_session),
+    state_redis=Depends(get_state_redis),
     current_user: User = Depends(require_admin),
     _: None = Depends(require_csrf),
 ):
@@ -212,6 +215,7 @@ async def retry_failed_jobs(
         (task_id,) = await enqueue_owned_tasks(
             [lambda: process_raw_jobs_batch.delay(batch_size)],
             user_id=current_user.id,
+            redis=state_redis,
         )
         status_url = status_url_for(task_id)
         response.status_code = 202

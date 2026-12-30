@@ -104,16 +104,27 @@ async def test_semantic_search_rejects_whitespace_only_query(client: AsyncClient
 
 
 @pytest.mark.integration
-async def test_stats_degrades_gracefully_on_cache_redis_error(client: AsyncClient, monkeypatch):
+async def test_stats_degrades_gracefully_on_cache_redis_error(client: AsyncClient):
+    from app.core.redis import get_cache_redis
+    from app.main import app
+
     broken = MagicMock()
     broken.get = AsyncMock(side_effect=RedisError("redis down"))
-    broken.set = AsyncMock(side_effect=RedisError("redis down"))
-    monkeypatch.setattr("app.api.v1.stats.get_cache_redis", AsyncMock(return_value=broken))
+    broken.setex = AsyncMock(side_effect=RedisError("redis down"))
+    prev_override = app.dependency_overrides.get(get_cache_redis)
+    app.dependency_overrides[get_cache_redis] = lambda: broken
+    try:
+        res = await client.get("/api/v1/stats/")
+    finally:
+        if prev_override is not None:
+            app.dependency_overrides[get_cache_redis] = prev_override
+        else:
+            app.dependency_overrides.pop(get_cache_redis, None)
 
-    res = await client.get("/api/v1/stats/")
     assert res.status_code == 200
     assert res.headers["cache-control"] == "public, max-age=60"
     assert "active_jobs" in res.json()
+    broken.get.assert_awaited_once()
 
 
 # ── Phase 2: Auth, BFLA, SSE pool, rate limits, tasks ────────────────────

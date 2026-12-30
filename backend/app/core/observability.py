@@ -19,6 +19,7 @@ from app.core.metrics import (
     record_http_request,
     render_prometheus_metrics,
 )
+from app.core.redis import get_state_redis
 
 logger = logging.getLogger("app.access")
 metrics_router = APIRouter()
@@ -134,12 +135,13 @@ def _verify_metrics_bearer(request: Request) -> None:
 async def prometheus_metrics(
     request: Request,
     session: AsyncSession = Depends(get_session),
+    state_redis=Depends(get_state_redis),
 ):
     """Expose Prometheus 0.0.4 metrics for internal scraping."""
     if not settings.METRICS_ENABLED:
         raise HTTPException(status_code=404, detail="Not found")
     _verify_metrics_bearer(request)
-    body = await render_prometheus_metrics(session=session)
+    body = await render_prometheus_metrics(session=session, redis=state_redis)
     return Response(
         content=body,
         media_type="text/plain; version=0.0.4; charset=utf-8",
