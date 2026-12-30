@@ -5,13 +5,12 @@ import random
 import re
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Optional
 
 from pydantic import ValidationError
 from redis.exceptions import RedisError
-from sqlalchemy import String, all_, bindparam, func, or_, text, update
-from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy import update
 from sqlmodel import select
 
 from app.ai.embedder import generate_embedding
@@ -33,7 +32,7 @@ from app.core.locks import acquire_lock, release_lock
 from app.core.redis import create_worker_cache_redis, create_worker_redis
 from app.models.job import Job
 from app.schemas.job import JobCreate
-from app.scraping.db_sync import DatabaseSyncService, invalidate_jobs_count_cache
+from app.scraping.db_sync import DatabaseSyncService
 from app.scraping.jd_extractor import enrich_with_descriptions
 from app.scraping.parsers.github import parse_github_jobs
 from app.scraping.parsers.linkedin import LinkedInScraper
@@ -56,25 +55,6 @@ LINKEDIN_STALE_AFTER_DAYS = 21
 
 async def _publish_job_event(redis, job: Job, skills: list) -> None:
     await publish_job_event(redis, job_event_payload(job, KIND_ENRICHED, skills))
-
-
-async def deactivate_unseen_github(
-    db_service: DatabaseSyncService, source_urls: list, seen_external_ids: list
-) -> int:
-    stmt = (
-        update(Job)
-        .where(Job.source == "github")
-        .where(Job.source_url.in_(source_urls))
-        .where(Job.external_id != all_(
-            bindparam("seen_ids", seen_external_ids, type_=ARRAY(String))
-        ))
-        .where(Job.is_active == True)  # noqa: E712
-        .values(is_active=False)
-        .returning(Job.canonical_hash)
-    )
-    deactivated = (await db_service.session.execute(stmt)).scalars().all()
-    await db_service.relink_hashes({h for h in deactivated if h})
-    return len(deactivated)
 
 
 @celery_app.task(
@@ -111,7 +91,7 @@ async def _scrape_github(self, task_id: str = None):
         }
 
         async with create_worker_session_ctx() as session:
-            db_service = DatabaseSyncService(session)
+            db_service = DatabaseSyncService(session, cache_redis=cache_redis)
             batch = []
 
             job_gen, successful_urls = await parse_github_jobs()
@@ -134,11 +114,9 @@ async def _scrape_github(self, task_id: str = None):
             await flush(batch)
 
             if successful_urls and seen_external_ids:
-                total_stats["deactivated"] = await deactivate_unseen_github(
-                    db_service, successful_urls, seen_external_ids
+                total_stats["deactivated"] = await db_service.deactivate_unseen_github(
+                    successful_urls, seen_external_ids
                 )
-                if total_stats["deactivated"]:
-                    await invalidate_jobs_count_cache(cache_redis)
             await session.commit()
 
         duration = time.monotonic() - start_time
@@ -571,26 +549,13 @@ def deactivate_stale_jobs(self, source: str = "linkedin", max_age_days: int = LI
 
 
 async def _deactivate_stale_jobs(self, source: str, max_age_days: int):
-    cutoff = utc_now() - timedelta(days=max_age_days)
     async with create_worker_session_ctx() as session:
-        deactivated = (await session.execute(
-            update(Job)
-            .where(Job.source == source)
-            .where(Job.is_active == True)  # noqa: E712
-            .where(Job.scraped_at < cutoff)
-            .values(is_active=False)
-            .returning(Job.canonical_hash)
-        )).scalars().all()
-        await DatabaseSyncService(session).relink_hashes({h for h in deactivated if h})
-        await session.commit()
+        deactivated = await DatabaseSyncService(session).deactivate_stale_jobs(
+            source, max_age_days
+        )
     if deactivated:
-        logger.info("Deactivated %d %s postings unseen for %d days", len(deactivated), source, max_age_days)
-        cache_redis = create_worker_cache_redis()
-        try:
-            await invalidate_jobs_count_cache(cache_redis)
-        finally:
-            await cache_redis.aclose(close_connection_pool=True)
-    return f"Deactivated {len(deactivated)}"
+        logger.info("Deactivated %d %s postings unseen for %d days", deactivated, source, max_age_days)
+    return f"Deactivated {deactivated}"
 
 
 @celery_app.task(
