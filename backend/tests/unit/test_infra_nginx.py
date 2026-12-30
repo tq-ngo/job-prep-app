@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 ENTRYPOINT = REPO_ROOT / "infra/nginx/docker-entrypoint.d/25-tls-and-realip.sh"
@@ -219,3 +220,63 @@ def test_resolver_auto_falls_back_to_docker_dns_when_resolv_conf_absent(tmp_path
     assert result.returncode == 0, result.stderr
     realip_conf = (conf_dir / "00-real-ip.conf").read_text()
     assert "resolver 127.0.0.11 valid=10s ipv6=off;" in realip_conf
+
+
+def test_security_headers_shared_via_snippet_and_csp_preserved(tmp_path):
+    snippet_path = REPO_ROOT / "infra/nginx/snippets/security-headers.conf"
+    assert snippet_path.is_file()
+    snippet = snippet_path.read_text()
+
+    shared_headers = (
+        'add_header X-Content-Type-Options "nosniff" always;',
+        'add_header Referrer-Policy "strict-origin-when-cross-origin" always;',
+        'add_header X-Frame-Options "DENY" always;',
+        'add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;',
+    )
+    for header in shared_headers:
+        assert header in snippet
+
+    http_conf = (REPO_ROOT / "infra/nginx/templates/default.conf.template").read_text()
+    result, conf_dir, _ = _run_entrypoint(
+        tmp_path,
+        {"NGINX_TLS_ENABLED": "true", "SERVER_NAME": "app.example.com"},
+        certs=("fullchain.pem", "privkey.pem"),
+    )
+    assert result.returncode == 0, result.stderr
+    tls_conf = (conf_dir / "default.conf").read_text()
+
+    for rendered in (http_conf, tls_conf):
+        assert "include /etc/nginx/snippets/security-headers.conf;" in rendered
+        assert "script-src 'self' 'unsafe-inline'" in rendered
+        for header in shared_headers:
+            assert header not in rendered
+
+    assert "upgrade-insecure-requests" not in http_conf
+    assert "upgrade-insecure-requests" in tls_conf
+    assert not (REPO_ROOT / "infra/nginx/tls.conf.example").exists()
+
+
+def test_envsubst_filter_baked_into_dockerfile_not_leaked_to_callers():
+    dockerfile = (REPO_ROOT / "infra/nginx/Dockerfile").read_text()
+    assert "ENV NGINX_ENVSUBST_FILTER=^SERVER_NAME$" in dockerfile
+
+    compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text())
+    nginx_env = compose["services"]["nginx"]["environment"]
+    assert "NGINX_ENVSUBST_FILTER" not in nginx_env
+
+    workflow = (REPO_ROOT / ".github/workflows/docker.yml").read_text()
+    assert "NGINX_ENVSUBST_FILTER" not in workflow
+
+
+def test_ci_validates_built_nginx_image_in_all_modes_without_shadow_template():
+    workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/docker.yml").read_text())
+    steps = workflow["jobs"]["build"]["steps"]
+    nginx_step = next(s for s in steps if "Validate nginx config" in s.get("name", ""))
+    run_script = nginx_step["run"]
+
+    assert "nginx:alpine" not in run_script
+    assert run_script.count("jobprep-nginx:latest /docker-entrypoint.sh nginx -t") == 3
+    assert "NGINX_TLS_ENABLED=false" in run_script
+    assert "TRUSTED_PROXY_CIDRS=" in run_script
+    assert "NGINX_TLS_ENABLED=true" in run_script
+    assert not (REPO_ROOT / "infra/nginx/templates/00-real-ip.conf.template").exists()

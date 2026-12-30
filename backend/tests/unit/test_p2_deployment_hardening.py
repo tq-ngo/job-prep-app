@@ -1,4 +1,6 @@
 """Unit & integration tests for P2.3 (Nginx dynamic DNS, /readyz draining, and compose bootstrap)."""
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -6,13 +8,13 @@ import yaml
 
 
 @pytest.mark.unit
-def test_nginx_dynamic_dns_request_id_and_metrics_block():
+def test_nginx_dynamic_dns_request_id_and_metrics_block(tmp_path):
     repo_root = Path(__file__).resolve().parents[3]
     if not (repo_root / "infra").is_dir():
         pytest.skip("Repository root infra/ directory not present")
 
     nginx_conf = (repo_root / "infra/nginx/nginx.conf").read_text()
-    realip_tmpl = (repo_root / "infra/nginx/templates/00-real-ip.conf.template").read_text()
+    entrypoint = repo_root / "infra/nginx/docker-entrypoint.d/25-tls-and-realip.sh"
     app_conf = (repo_root / "infra/nginx/snippets/app.conf").read_text()
 
     # P2.1 + P2.3 in nginx.conf: JSON logging, request_id map, no static upstreams.
@@ -21,8 +23,26 @@ def test_nginx_dynamic_dns_request_id_and_metrics_block():
     assert "upstream backend" not in nginx_conf
     assert "upstream frontend" not in nginx_conf
 
-    # Fallback template keeps resolver for raw nginx:alpine CI check.
-    assert "resolver 127.0.0.11 valid=10s ipv6=off;" in realip_tmpl
+    # Entrypoint emits the default Docker DNS resolver into 00-real-ip.conf.
+    conf_dir = tmp_path / "conf.d"
+    cert_dir = tmp_path / "certs"
+    conf_dir.mkdir()
+    cert_dir.mkdir()
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("NGINX_RESOLVER", "NGINX_TLS_ENABLED", "TRUSTED_PROXY_CIDRS")
+    }
+    env.update(
+        {
+            "NGINX_CONF_DIR": str(conf_dir),
+            "NGINX_CERT_DIR": str(cert_dir),
+            "NGINX_TLS_ENABLED": "false",
+        }
+    )
+    result = subprocess.run(["sh", str(entrypoint)], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "resolver 127.0.0.11 valid=10s ipv6=off;" in (conf_dir / "00-real-ip.conf").read_text()
 
     # app.conf uses dynamic variables for proxy_pass, passes X-Request-ID, blocks /metrics.
     assert "set $backend_upstream http://backend:8000;" in app_conf
