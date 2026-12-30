@@ -28,17 +28,6 @@ export function canAttemptAuthResume(cookies: CookieStoreLike): boolean {
   return cookies.has(CSRF_COOKIE_NAME) && !cookies.has(RESUME_GUARD_COOKIE_NAME);
 }
 
-export function buildAuthResumeUrl(nextPath: string): string {
-  return `${AUTH_RESUME_PATH}?next=${encodeURIComponent(nextPath)}`;
-}
-
-export function buildLoginUrl(nextPath: string, reason?: string): string {
-  const search = reason
-    ? `?next=${encodeURIComponent(nextPath)}&reason=${encodeURIComponent(reason)}`
-    : `?next=${encodeURIComponent(nextPath)}`;
-  return `${LOGIN_PATH}${search}`;
-}
-
 export function resolveUnauthenticatedRedirect(
   cookies: CookieStoreLike,
   nextPath: string,

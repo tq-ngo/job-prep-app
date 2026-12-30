@@ -84,9 +84,6 @@ export default function FilterDropdown({
       } else {
         openMenu(e.key === "ArrowUp" ? items.length - 1 : selectedIndex);
       }
-    } else if (e.key === "Escape" && open) {
-      e.preventDefault();
-      closeAndReturnFocus();
     }
   };
 
@@ -106,9 +103,6 @@ export default function FilterDropdown({
     } else if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       selectIndex(activeIndex);
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      closeAndReturnFocus();
     } else if (e.key === "Tab") {
       setOpen(false);
     }
