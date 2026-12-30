@@ -100,6 +100,7 @@ class IdempotencyGuard:
         user_id: int,
         idempotency_key: Optional[str],
         fingerprint_payload: Any,
+        redis: Optional[Redis] = None,
     ) -> None:
         self.key = normalize_idempotency_key(idempotency_key)
         self.scope = scope
@@ -112,7 +113,7 @@ class IdempotencyGuard:
                 ensure_ascii=True,
             ).encode("utf-8")
         ).hexdigest()
-        self._redis: Optional[Redis] = None
+        self._redis: Optional[Redis] = redis
         self._redis_key: Optional[str] = None
         self._claimed = False
 
@@ -129,7 +130,8 @@ class IdempotencyGuard:
         )
 
         try:
-            self._redis = await get_redis_pool()
+            if self._redis is None:
+                self._redis = await get_redis_pool()
             for _ in range(2):
                 acquired = await self._redis.set(
                     self._redis_key,

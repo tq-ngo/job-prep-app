@@ -102,6 +102,11 @@ async def get_redis_pool() -> aioredis.Redis:
     return aioredis.Redis(connection_pool=_pool)
 
 
+async def get_state_redis() -> aioredis.Redis:
+    """FastAPI dependency returning a Redis client backed by the state/queue pool."""
+    return await get_redis_pool()
+
+
 async def get_cache_redis() -> aioredis.Redis:
     """
     Returns a Redis client backed by the evictable cache connection pool.

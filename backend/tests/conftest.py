@@ -26,7 +26,7 @@ from sqlmodel import SQLModel
 from app.main import app
 from app.config import settings
 from app.core.database import get_session
-from app.core.redis import get_redis_pool
+from app.core.redis import get_cache_redis, get_redis_pool, get_state_redis
 from app.core.security import (
     create_access_token,
     create_refresh_token,
@@ -135,6 +135,8 @@ async def client(
 
     app.dependency_overrides[get_session] = lambda: mock_db_session
     app.dependency_overrides[get_redis_pool] = lambda: fake_redis
+    app.dependency_overrides[get_state_redis] = lambda: fake_redis
+    app.dependency_overrides[get_cache_redis] = lambda: fake_redis
     monkeypatch.setattr("app.api.v1.sse._session_factory", _mock_session_factory)
 
     transport = ASGITransport(app=app)

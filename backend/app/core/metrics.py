@@ -354,10 +354,11 @@ async def render_prometheus_metrics(
     session: Optional[AsyncSession] = None,
     *,
     readouts: Optional[MetricsReadouts] = None,
+    redis: Optional[Any] = None,
 ) -> str:
     """Flush worker metrics and render Prometheus text exposition format 0.0.4."""
     active_readouts = readouts or _DEFAULT_READOUTS
-    await flush_metrics_async(include_sse=True)
+    await flush_metrics_async(redis_client=redis, include_sse=True)
 
     http_c: Dict[str, int] = {}
     http_hb: Dict[str, int] = {}
@@ -369,8 +370,8 @@ async def render_prometheus_metrics(
     dlq_depth = 0
 
     try:
-        redis = await core_redis.get_redis_pool()
-        async with redis.pipeline(transaction=False) as pipe:
+        client = redis if redis is not None else await core_redis.get_redis_pool()
+        async with client.pipeline(transaction=False) as pipe:
             pipe.hgetall(_HTTP_COUNTERS_KEY)
             pipe.hgetall(_HTTP_HIST_BUCKETS_KEY)
             pipe.hgetall(_HTTP_HIST_SUM_KEY)
@@ -405,10 +406,10 @@ async def render_prometheus_metrics(
             except (ValueError, TypeError):
                 stale_worker_ids.append(worker_id)
         if stale_worker_ids:
-            await redis.hdel(_SSE_WORKERS_KEY, *stale_worker_ids)
+            await client.hdel(_SSE_WORKERS_KEY, *stale_worker_ids)
 
-        open_breakers = await active_readouts.open_breakers(redis)
-        dlq_depth = await active_readouts.dlq_depth(redis)
+        open_breakers = await active_readouts.open_breakers(client)
+        dlq_depth = await active_readouts.dlq_depth(client)
     except Exception as exc:
         logger.debug("Metrics Redis read fell back to local state: %s", exc)
         with _lock:
