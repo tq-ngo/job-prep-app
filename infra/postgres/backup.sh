@@ -7,20 +7,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck source=infra/postgres/common.sh
+source "${SCRIPT_DIR}/common.sh"
 
-if [[ -f "${ROOT_DIR}/.env" ]]; then
-  set -a
-  # shellcheck disable=SC1091
-  source "${ROOT_DIR}/.env"
-  set +a
-fi
-
-COMPOSE_FILE="${COMPOSE_FILE:-${ROOT_DIR}/docker-compose.yml}"
 BACKUP_DIR="${BACKUP_DIR:-${SCRIPT_DIR}/backups}"
 RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-14}"
-POSTGRES_USER="${POSTGRES_USER:?POSTGRES_USER must be set}"
-POSTGRES_DB="${POSTGRES_DB:?POSTGRES_DB must be set}"
 
 mkdir -p "${BACKUP_DIR}"
 umask 077
@@ -34,22 +25,16 @@ cleanup() {
 trap cleanup EXIT
 
 echo "[backup] Dumping database '${POSTGRES_DB}'..."
-docker compose -f "${COMPOSE_FILE}" exec -T postgres \
-  pg_dump -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" \
+pg_exec pg_dump -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" \
   --format=custom --compress=6 --no-owner --no-privileges \
   > "${TMP_FILE}"
 
 # Verify archive readability before promoting over atomic boundary.
-docker compose -f "${COMPOSE_FILE}" exec -T postgres \
-  pg_restore --list < "${TMP_FILE}" > /dev/null
+pg_exec pg_restore --list < "${TMP_FILE}" > /dev/null
 
 mv "${TMP_FILE}" "${OUT_FILE}"
 
-if command -v sha256sum >/dev/null 2>&1; then
-  sha256sum "${OUT_FILE}" > "${OUT_FILE}.sha256"
-elif command -v shasum >/dev/null 2>&1; then
-  shasum -a 256 "${OUT_FILE}" > "${OUT_FILE}.sha256"
-fi
+sha256_write "${OUT_FILE}"
 
 find "${BACKUP_DIR}" -maxdepth 1 -type f \( -name "*.dump" -o -name "*.dump.sha256" \) -mtime "+${RETENTION_DAYS}" -delete
 echo "[backup] Completed: ${OUT_FILE}"
