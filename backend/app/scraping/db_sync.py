@@ -4,8 +4,8 @@ from datetime import timedelta
 from typing import Any, Awaitable, Callable, Dict, List, Set, Tuple
 
 from cachetools import LRUCache
-from sqlalchemy import and_, case, func, literal_column, select, text, tuple_, update
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import String, all_, and_, bindparam, case, func, literal_column, select, text, tuple_, update
+from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.datetime_utils import utc_now
@@ -66,8 +66,82 @@ class DatabaseSyncService:
     spending network on job-description extraction.
     """
 
-    def __init__(self, session: AsyncSession):
+    def __init__(self, session: AsyncSession, *, cache_redis=None):
         self.session = session
+        self._cache_redis = cache_redis
+
+    def _is_postgres(self) -> bool:
+        bind = self.session.get_bind()
+        return bind is not None and bind.dialect.name == "postgresql"
+
+    async def _invalidate_count_cache(self, cache_redis=None) -> None:
+        redis = cache_redis if cache_redis is not None else self._cache_redis
+        if redis is not None:
+            await invalidate_jobs_count_cache(redis)
+            return
+        client = create_worker_cache_redis()
+        try:
+            await invalidate_jobs_count_cache(client)
+        finally:
+            await client.aclose(close_connection_pool=True)
+
+    async def _finalize_deactivation(
+        self, deactivated_hashes: List[Any], *, cache_redis=None
+    ) -> int:
+        if deactivated_hashes:
+            await self.relink_hashes({h for h in deactivated_hashes if h})
+        await self.session.commit()
+        if deactivated_hashes:
+            await self._invalidate_count_cache(cache_redis=cache_redis)
+        return len(deactivated_hashes)
+
+    async def deactivate_unseen_github(
+        self,
+        source_urls: List[str],
+        seen_external_ids: List[str],
+        *,
+        cache_redis=None,
+    ) -> int:
+        """Deactivate GitHub jobs missing from the latest scrape, relink duplicates, and bump count cache."""
+        if not source_urls or not seen_external_ids:
+            return 0
+        if self._is_postgres():
+            unseen_filter = Job.external_id != all_(
+                bindparam("seen_ids", seen_external_ids, type_=ARRAY(String))
+            )
+        else:
+            unseen_filter = Job.external_id.notin_(seen_external_ids)
+        stmt = (
+            update(Job)
+            .where(Job.source == "github")
+            .where(Job.source_url.in_(source_urls))
+            .where(unseen_filter)
+            .where(Job.is_active == True)  # noqa: E712
+            .values(is_active=False)
+            .returning(Job.canonical_hash)
+        )
+        deactivated = (await self.session.execute(stmt)).scalars().all()
+        return await self._finalize_deactivation(list(deactivated), cache_redis=cache_redis)
+
+    async def deactivate_stale_jobs(
+        self,
+        source: str,
+        max_age_days: int,
+        *,
+        cache_redis=None,
+    ) -> int:
+        """Deactivate jobs for `source` unseen for `max_age_days`, relink duplicates, and bump count cache."""
+        cutoff = utc_now() - timedelta(days=max_age_days)
+        stmt = (
+            update(Job)
+            .where(Job.source == source)
+            .where(Job.is_active == True)  # noqa: E712
+            .where(Job.scraped_at < cutoff)
+            .values(is_active=False)
+            .returning(Job.canonical_hash)
+        )
+        deactivated = (await self.session.execute(stmt)).scalars().all()
+        return await self._finalize_deactivation(list(deactivated), cache_redis=cache_redis)
 
     async def sync_batch(
         self,
@@ -333,6 +407,8 @@ class DatabaseSyncService:
     async def relink_hashes(self, hashes: Set[str]) -> int:
         if not hashes:
             return 0
+        if not self._is_postgres():
+            return await self._relink_hashes_portable(hashes)
         await self.session.execute(
             text("SELECT pg_advisory_xact_lock(:key)"), {"key": _RELINK_LOCK_KEY}
         )
@@ -383,6 +459,46 @@ class DatabaseSyncService:
             {"hashes": sorted(hashes)},
         )
         return result.rowcount or 0
+
+    async def _relink_hashes_portable(self, hashes: Set[str]) -> int:
+        """Dialect-portable equivalent of `relink_hashes` for non-PostgreSQL backends (e.g. SQLite tests)."""
+        rows = (
+            await self.session.execute(
+                select(Job).where(Job.canonical_hash.in_(sorted(hashes)))
+            )
+        ).scalars().all()
+        groups: Dict[str, List[Job]] = {}
+        for row in rows:
+            if row.canonical_hash:
+                groups.setdefault(row.canonical_hash, []).append(row)
+
+        updated = 0
+        for group in groups.values():
+            group.sort(key=lambda r: (not r.is_active, r.first_seen_at, str(r.id)))
+            canonical = group[0]
+            source_counts: Dict[str, int] = {}
+            for row in group:
+                source_counts[row.source] = source_counts.get(row.source, 0) + 1
+                source_rank = source_counts[row.source]
+                if row.id == canonical.id:
+                    new_canonical_id = None
+                elif row.source == canonical.source:
+                    new_canonical_id = (
+                        canonical.id if row.apply_url == canonical.apply_url else None
+                    )
+                elif source_rank == 1:
+                    new_canonical_id = canonical.id
+                else:
+                    new_canonical_id = None
+
+                if row.canonical_id != new_canonical_id:
+                    await self.session.execute(
+                        update(Job)
+                        .where(Job.id == row.id)
+                        .values(canonical_id=new_canonical_id)
+                    )
+                    updated += 1
+        return updated
 
     # ── Cache population ────────────────────────────────────────────────
 

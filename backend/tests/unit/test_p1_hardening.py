@@ -144,7 +144,7 @@ async def test_bfs_crawler_closes_session_before_http_fetch(monkeypatch):
 def test_build_job_filters_emits_jsonb_containment_on_postgres():
     from sqlalchemy.dialects import postgresql
     from sqlmodel import select
-    from app.api.v1.jobs import build_job_filters
+    from app.core.job_catalog import build_job_filters
     from app.models.job import Job
 
     filters, _ = build_job_filters(is_postgres=True, skill="python", q="graphql")

@@ -255,7 +255,7 @@ async def test_github_deactivation_binds_ids_as_one_array(worker_db):
     # Far past asyncpg's 32,767 bind-parameter ceiling.
     seen = [kept.external_id] + [f"other-{i}" for i in range(40_000)]
     async with AsyncSession(worker_db) as s:
-        count = await job_tasks.deactivate_unseen_github(DatabaseSyncService(s), [readme], seen)
+        count = await DatabaseSyncService(s).deactivate_unseen_github([readme], seen)
         await s.commit()
 
     assert count == 1
