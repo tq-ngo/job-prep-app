@@ -1,8 +1,6 @@
-import asyncio
 import hashlib
 import re
 import time
-import weakref
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
@@ -12,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from app.core.redis import create_worker_cache_redis
+from app.core.redis import PerLoopRedisCache, create_worker_cache_redis
 from app.models.url_seen import UrlSeen
 
 TRACKING_PARAMS = frozenset(
@@ -96,24 +94,16 @@ class NewsUrlDeduplicator:
         clock: Callable[[], float] = time.time,
         max_cache_size: int = 10_000,
     ):
-        self._redis = redis
-        self._redis_factory = redis_factory or create_worker_cache_redis
         self._clock = clock
-        self._redis_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, object]" = (
-            weakref.WeakKeyDictionary()
+        self._redis_cache = PerLoopRedisCache(
+            redis_factory or create_worker_cache_redis,
+            redis=redis,
         )
         self._seen_urls: LRUCache = LRUCache(maxsize=max_cache_size)
 
     def _get_redis(self):
         """Return the configured cache Redis client, or this event loop's client on first use."""
-        if self._redis is not None:
-            return self._redis
-        loop = asyncio.get_running_loop()
-        client = self._redis_by_loop.get(loop)
-        if client is None:
-            client = self._redis_factory()
-            self._redis_by_loop[loop] = client
-        return client
+        return self._redis_cache.get()
 
     async def is_seen(self, url: str, session: AsyncSession) -> bool:
         """Sequential 3-layer check: LRU -> Redis ZSET -> url_seen table."""

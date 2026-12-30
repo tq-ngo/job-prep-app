@@ -33,7 +33,7 @@ from app.core.events import (
 )
 from app.core.metrics import sse_stream_closed, sse_stream_opened
 from app.core.rate_limit import limiter
-from app.core.redis import get_state_redis
+from app.core.redis import get_cache_redis, get_state_redis
 from app.core.security import TokenError
 from app.core.session_auth import SessionAuthError, verify_access_session
 
@@ -69,10 +69,17 @@ async def close_sse_hubs() -> None:
 async def _check_session_active(
     raw_token: str,
     *,
+    state_redis,
+    cache_redis=None,
     session_factory: Callable[[], Any],
 ) -> None:
     try:
-        await verify_access_session(raw_token, session_factory=session_factory)
+        await verify_access_session(
+            raw_token,
+            session_factory=session_factory,
+            redis=state_redis,
+            cache_redis=cache_redis,
+        )
     except SessionAuthError as exc:
         raise TokenError(exc.reason)
 
@@ -95,6 +102,7 @@ async def _stream_from_hub(
     request: Request,
     hub: StreamHub,
     state_redis,
+    cache_redis=None,
     session_factory: Callable[[], Any],
     event_name: str,
     raw_token: str,
@@ -145,7 +153,10 @@ async def _stream_from_hub(
             if now - last_auth_check > AUTH_RECHECK_SECONDS:
                 try:
                     await _check_session_active(
-                        raw_token, session_factory=session_factory
+                        raw_token,
+                        state_redis=state_redis,
+                        cache_redis=cache_redis,
+                        session_factory=session_factory,
                     )
                 except TokenError:
                     logger.info("SSE closing (%s): token expired or revoked", event_name)
@@ -191,6 +202,7 @@ async def job_event_generator(
     stream_id: str,
     *,
     state_redis,
+    cache_redis=None,
     session_factory: Callable[[], Any] = AsyncSessionLocal,
     hub: StreamHub = jobs_hub,
 ):
@@ -200,6 +212,7 @@ async def job_event_generator(
             request=request,
             hub=hub,
             state_redis=state_redis,
+            cache_redis=cache_redis,
             session_factory=session_factory,
             event_name="job",
             raw_token=raw_token,
@@ -223,6 +236,7 @@ async def news_event_generator(
     stream_id: str,
     *,
     state_redis,
+    cache_redis=None,
     session_factory: Callable[[], Any] = AsyncSessionLocal,
     hub: StreamHub = news_hub,
 ):
@@ -232,6 +246,7 @@ async def news_event_generator(
             request=request,
             hub=hub,
             state_redis=state_redis,
+            cache_redis=cache_redis,
             session_factory=session_factory,
             event_name="news",
             raw_token=raw_token,
@@ -248,12 +263,16 @@ async def _verify_sse_caller(
     access_token: Optional[str],
     *,
     state_redis,
+    cache_redis=None,
     session_factory: Callable[[], Any],
 ) -> Tuple[dict, str]:
     """Authenticate an SSE caller, verify active status, and register a stream slot."""
     try:
         verified = await verify_access_session(
-            access_token, session_factory=session_factory
+            access_token,
+            session_factory=session_factory,
+            redis=state_redis,
+            cache_redis=cache_redis,
         )
     except SessionAuthError as exc:
         raise HTTPException(status_code=401, detail=exc.detail)
@@ -275,12 +294,14 @@ async def stream_job_alerts(
     ),
     access_token: Optional[str] = Cookie(default=None, alias=ACCESS_COOKIE),
     state_redis=Depends(get_state_redis),
+    cache_redis=Depends(get_cache_redis),
     session_factory: Callable[[], Any] = Depends(get_sse_session_factory),
 ):
     """Live job feed authenticated by the HttpOnly access-token cookie."""
     payload, stream_id = await _verify_sse_caller(
         access_token,
         state_redis=state_redis,
+        cache_redis=cache_redis,
         session_factory=session_factory,
     )
 
@@ -300,6 +321,7 @@ async def stream_job_alerts(
             payload["sub"],
             stream_id,
             state_redis=state_redis,
+            cache_redis=cache_redis,
             session_factory=session_factory,
         ),
         media_type="text/event-stream",
@@ -316,12 +338,14 @@ async def stream_news_events(
     ),
     access_token: Optional[str] = Cookie(default=None, alias=ACCESS_COOKIE),
     state_redis=Depends(get_state_redis),
+    cache_redis=Depends(get_cache_redis),
     session_factory: Callable[[], Any] = Depends(get_sse_session_factory),
 ):
     """Live daily news feed authenticated by the HttpOnly access-token cookie."""
     payload, stream_id = await _verify_sse_caller(
         access_token,
         state_redis=state_redis,
+        cache_redis=cache_redis,
         session_factory=session_factory,
     )
     effective_last_id = sanitize_last_event_id(
@@ -335,6 +359,7 @@ async def stream_news_events(
             payload["sub"],
             stream_id,
             state_redis=state_redis,
+            cache_redis=cache_redis,
             session_factory=session_factory,
         ),
         media_type="text/event-stream",

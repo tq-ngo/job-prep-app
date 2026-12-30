@@ -174,20 +174,16 @@ def test_settings_validates_linkedin_proxy_and_webhook_urls():
 
 
 @pytest.mark.unit
-async def test_tls_impersonate_scraper_rotates_proxy_urls_across_attempts(monkeypatch):
+async def test_tls_impersonate_scraper_rotates_proxy_urls_across_attempts():
+    import ipaddress
     from types import SimpleNamespace
     from app.scraping.http_scraper import TLSImpersonateScraper
 
-    monkeypatch.setattr("app.scraping.http_scraper.asyncio.sleep", AsyncMock())
-    monkeypatch.setattr("app.scraping.http_scraper.circuit_breaker.allow_request", AsyncMock(return_value=True))
-    monkeypatch.setattr("app.scraping.http_scraper.circuit_breaker.record_success", AsyncMock())
-    monkeypatch.setattr("app.scraping.http_scraper.circuit_breaker.record_failure", AsyncMock())
-
-    target = MagicMock()
-    target.url = "https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/123"
-    target.curl_resolve = MagicMock(return_value=["www.linkedin.com:443:1.2.3.4"])
-    monkeypatch.setattr("app.scraping.http_scraper.resolve_crawl_target", lambda url: target)
-
+    cb = MagicMock(
+        allow_request=AsyncMock(return_value=True),
+        record_success=AsyncMock(),
+        record_failure=AsyncMock(),
+    )
     seen_proxies: list = []
     seen_curl_opts: list = []
     responses = [
@@ -201,11 +197,16 @@ async def test_tls_impersonate_scraper_rotates_proxy_urls_across_attempts(monkey
         seen_curl_opts.append(kwargs.get("curl_options"))
         return responses.pop(0)
 
-    monkeypatch.setattr("app.scraping.http_scraper.requests.get", _fake_get)
-
-    scraper = TLSImpersonateScraper(proxy_urls=["http://p1:8080", "http://p2:8080"])
-    first = await scraper.fetch_page(target.url, max_retries=2, base_backoff=0.0)
-    second = await scraper.fetch_page(target.url, max_retries=1, base_backoff=0.0)
+    scraper = TLSImpersonateScraper(
+        proxy_urls=["http://p1:8080", "http://p2:8080"],
+        transport=_fake_get,
+        resolver=lambda _host: [ipaddress.ip_address("1.2.3.4")],
+        circuit_breaker=cb,
+        sleep_fn=AsyncMock(),
+    )
+    target_url = "https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/123"
+    first = await scraper.fetch_page(target_url, max_retries=2, base_backoff=0.0)
+    second = await scraper.fetch_page(target_url, max_retries=1, base_backoff=0.0)
 
     assert first == "<html>ok</html>"
     assert second == "<html>ok2</html>"
@@ -281,8 +282,11 @@ async def test_linkedin_zero_job_streak_alerts_and_resets(
     monkeypatch.setattr(settings, "LINKEDIN_ZERO_JOB_ALERT_THRESHOLD", 2)
     monkeypatch.setattr(settings, "LINKEDIN_ALERT_WEBHOOK_URL", "https://alerts.example.com/hook")
 
-    fake_redis.aclose = AsyncMock()
-    monkeypatch.setattr(job_tasks, "create_worker_redis", lambda: fake_redis)
+    @asynccontextmanager
+    async def _worker_redis():
+        yield fake_redis
+
+    monkeypatch.setattr(job_tasks, "worker_redis_ctx", _worker_redis)
 
     @asynccontextmanager
     async def _worker_session():

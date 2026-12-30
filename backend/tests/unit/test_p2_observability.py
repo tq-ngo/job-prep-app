@@ -2,11 +2,16 @@
 import json
 import logging
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from app.ai.gemini_client import _classify, acquire_gemini_slots, GeminiThrottled
+from app.ai.gemini_client import (
+    GeminiThrottled,
+    GeminiTransientError,
+    acquire_gemini_slots,
+    generate_text,
+)
 from app.config import Settings, settings
 from app.core.logging_config import (
     JsonLogFormatter,
@@ -172,8 +177,13 @@ async def test_request_id_header_and_prometheus_metrics_endpoint(
     assert bad_res.headers["x-request-id"] != "bad header value!"
     assert len(bad_res.headers["x-request-id"]) == 32
 
-    # Trigger Gemini 429 & throttle metrics.
-    _classify(Exception("429 ResourceExhausted: rate limit hit"))
+    # Trigger Gemini 429 & throttle metrics through public seams.
+    failing_client = MagicMock()
+    failing_client.aio.models.generate_content = AsyncMock(
+        side_effect=Exception("429 ResourceExhausted: rate limit hit")
+    )
+    with pytest.raises(GeminiTransientError):
+        await generate_text("ping", client=failing_client)
     await fake_redis.set("gemini:slots:999999999", "0")
     monkeypatch.setattr(settings, "GEMINI_REQUESTS_PER_MINUTE", 4)
     monkeypatch.setattr(settings, "GEMINI_SEARCH_RESERVED_RPM", 1)
@@ -183,8 +193,7 @@ async def test_request_id_header_and_prometheus_metrics_endpoint(
         await acquire_gemini_slots(fake_redis, 1, priority="background")
 
     # Trigger circuit-breaker open + active SSE stream gauge.
-    cb = CircuitBreaker()
-    cb._get_redis = lambda: fake_redis
+    cb = CircuitBreaker(redis=fake_redis)
     for _ in range(FAILURE_THRESHOLD):
         await cb.record_failure("slow-site.example")
     record_circuit_breaker_open()

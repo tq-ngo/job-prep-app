@@ -142,7 +142,12 @@ async def test_query_embeddings_are_cached(gemini_key, fake_redis):
         )  # same after normalizing
 
     assert first == second == [0.1, 0.2]
-    embed.assert_awaited_once_with("react frontend", task_type="RETRIEVAL_QUERY")
+    embed.assert_awaited_once_with(
+        "react frontend",
+        task_type="RETRIEVAL_QUERY",
+        redis=fake_redis,
+        priority="search",
+    )
 
 
 # ── CSRF on state-changing scrape routes ────────────────────────────────
