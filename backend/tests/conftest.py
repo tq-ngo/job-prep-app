@@ -25,6 +25,7 @@ from sqlmodel import SQLModel
 
 from app.main import app
 from app.config import settings
+from app.api.v1.sse import get_sse_session_factory
 from app.core.database import get_session
 from app.core.redis import get_cache_redis, get_redis_pool, get_state_redis
 from app.core.security import (
@@ -79,7 +80,6 @@ def patch_redis_and_limiter(fake_redis, monkeypatch):
     monkeypatch.setattr("app.api.v1.stats.get_cache_redis", _mock_get_redis_pool)
     monkeypatch.setattr("app.api.v1.search.get_redis_pool", _mock_get_redis_pool)
     monkeypatch.setattr("app.api.v1.search.get_cache_redis", _mock_get_redis_pool)
-    monkeypatch.setattr("app.api.v1.sse.get_redis_pool", _mock_get_redis_pool)
     monkeypatch.setattr("app.core.task_ops.get_redis_pool", _mock_get_redis_pool)
     monkeypatch.setattr("app.core.http_hygiene.get_redis_pool", _mock_get_redis_pool)
 
@@ -134,10 +134,10 @@ async def client(
         yield mock_db_session
 
     app.dependency_overrides[get_session] = lambda: mock_db_session
+    app.dependency_overrides[get_sse_session_factory] = lambda: _mock_session_factory
     app.dependency_overrides[get_redis_pool] = lambda: fake_redis
     app.dependency_overrides[get_state_redis] = lambda: fake_redis
     app.dependency_overrides[get_cache_redis] = lambda: fake_redis
-    monkeypatch.setattr("app.api.v1.sse._session_factory", _mock_session_factory)
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
