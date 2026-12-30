@@ -28,7 +28,7 @@ function isUnfilteredDatePageOne(params: JobListParams | undefined): boolean {
   );
 }
 
-export function useJobs(
+function useJobs(
   params: JobListParams,
   options: { initialData?: JobListResponse; initialDataUpdatedAt?: number } = {},
 ) {
