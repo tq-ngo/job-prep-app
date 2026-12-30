@@ -1,9 +1,8 @@
 "use client";
 
-import type { MouseEvent } from "react";
+import type { MouseEvent, Ref } from "react";
 import type { JobSummary } from "@/lib/api";
-import { formatLocation, formatPay, formatPostedAgo } from "@/lib/format";
-import { getJobSponsorship } from "@/lib/sponsorship";
+import { formatPostedAgo, getJobDisplayMeta } from "@/lib/format";
 import Badge from "@/components/ui/Badge";
 import { cn } from "@/components/ui/cn";
 import CompanyAvatar from "./CompanyAvatar";
@@ -19,6 +18,7 @@ interface JobListItemProps {
   tabbable: boolean;
   onSelect: (job: JobSummary, e: MouseEvent<HTMLAnchorElement>) => void;
   onPrefetch: (id: string) => void;
+  linkRef?: Ref<HTMLAnchorElement>;
 }
 
 /**
@@ -33,10 +33,12 @@ export default function JobListItem({
   tabbable,
   onSelect,
   onPrefetch,
+  linkRef,
 }: JobListItemProps) {
   const skills = job.skills?.slice(0, 3) ?? [];
-  const sponsorship = getJobSponsorship(job);
-  const pay = formatPay(job);
+  const { pay, location, showRemoteBadge, sponsorship } = getJobDisplayMeta(job, {
+    locationFallback: "—",
+  });
 
   const handleClick = (e: MouseEvent<HTMLAnchorElement>) => {
     // Let the browser handle new-tab/new-window gestures.
@@ -50,9 +52,9 @@ export default function JobListItem({
   return (
     <li>
       <a
+        ref={linkRef}
         href={href}
         data-job-link
-        data-job-id={job.id}
         tabIndex={tabbable ? 0 : -1}
         aria-current={isActive ? "true" : undefined}
         onClick={handleClick}
@@ -91,22 +93,14 @@ export default function JobListItem({
             {job.company}
           </p>
           <p className={cn("text-body-small truncate", isActive ? "text-on-secondary-container" : "text-on-surface-variant")}>
-            {formatLocation(job, "—")}
+            {location}
           </p>
 
-          {(job.is_remote || sponsorship?.label) && (
+          {(showRemoteBadge || sponsorship) && (
             <p className="mt-2 flex flex-wrap items-center gap-1.5">
-              {job.is_remote && job.location && <Badge variant="remote">Remote</Badge>}
-              {sponsorship?.label && (
-                <Badge
-                  variant={
-                    sponsorship.status === "citizenship"
-                      ? "citizenship"
-                      : sponsorship.status === "no_sponsorship"
-                        ? "no_sponsorship"
-                        : "sponsorship"
-                  }
-                >
+              {showRemoteBadge && <Badge variant="remote">Remote</Badge>}
+              {sponsorship && (
+                <Badge variant={sponsorship.badgeVariant}>
                   {sponsorship.label}
                 </Badge>
               )}

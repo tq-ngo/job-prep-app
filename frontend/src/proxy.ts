@@ -23,9 +23,8 @@ const EXPIRY_BUFFER_SECONDS = 5
 
 import {
   ACCESS_COOKIE_NAME,
-  AUTH_RESUME_PATH,
-  CSRF_COOKIE_NAME,
   RESUME_GUARD_COOKIE_NAME,
+  resolveUnauthenticatedRedirect,
 } from '@/lib/auth-cookies'
 
 const RESUME_GUARD_SECONDS = 15
@@ -218,15 +217,6 @@ function deleteCookieWithScope(res: NextResponse, name: string) {
   }
 }
 
-function redirectToLogin(request: NextRequest, next: string) {
-  const url = request.nextUrl.clone()
-  url.pathname = '/login'
-  url.search = `?next=${encodeURIComponent(next)}`
-  const res = setNoStore(NextResponse.redirect(url))
-  deleteCookieWithScope(res, RESUME_GUARD_COOKIE_NAME)
-  return res
-}
-
 export async function proxy(request: NextRequest) {
   const { pathname, search } = request.nextUrl
   const hasSession = await hasValidSession(request)
@@ -245,25 +235,26 @@ export async function proxy(request: NextRequest) {
     }
 
     const next = cleanNextPath(pathname, search)
-    const mayHaveRefresh = request.cookies.has(CSRF_COOKIE_NAME)
-    const alreadyTried = request.cookies.has(RESUME_GUARD_COOKIE_NAME)
-    if (!mayHaveRefresh || alreadyTried) {
-      return redirectToLogin(request, next)
+    const decision = resolveUnauthenticatedRedirect(request.cookies, next)
+    const url = request.nextUrl.clone()
+    url.pathname = decision.pathname
+    url.search = decision.search
+    const res = setNoStore(NextResponse.redirect(url))
+
+    if (decision.action === 'resume') {
+      const domain = cookieDomain()
+      res.cookies.set(RESUME_GUARD_COOKIE_NAME, '1', {
+        maxAge: RESUME_GUARD_SECONDS,
+        httpOnly: true,
+        secure: isSecureRequest(request),
+        sameSite: 'lax',
+        path: '/',
+        ...(domain ? { domain } : {}),
+      })
+    } else {
+      deleteCookieWithScope(res, RESUME_GUARD_COOKIE_NAME)
     }
 
-    const url = request.nextUrl.clone()
-    url.pathname = AUTH_RESUME_PATH
-    url.search = `?next=${encodeURIComponent(next)}`
-    const res = setNoStore(NextResponse.redirect(url))
-    const domain = cookieDomain()
-    res.cookies.set(RESUME_GUARD_COOKIE_NAME, '1', {
-      maxAge: RESUME_GUARD_SECONDS,
-      httpOnly: true,
-      secure: isSecureRequest(request),
-      sameSite: 'lax',
-      path: '/',
-      ...(domain ? { domain } : {}),
-    })
     return res
   }
 

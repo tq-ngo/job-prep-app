@@ -1,10 +1,40 @@
 export type SponsorshipStatus = "sponsorship_available" | "citizenship" | "no_sponsorship";
+export type SponsorshipBadgeVariant = "citizenship" | "no_sponsorship" | "sponsorship";
 
 export interface SponsorshipInfo {
   status: SponsorshipStatus;
   label: string;
+  badgeVariant: SponsorshipBadgeVariant;
   isCitizenOnly: boolean;
   isF1Eligible: boolean;
+}
+
+function buildSponsorshipInfo(status: SponsorshipStatus, label?: string | null): SponsorshipInfo {
+  if (status === "citizenship") {
+    return {
+      status,
+      label: label || "US Citizen Required",
+      badgeVariant: "citizenship",
+      isCitizenOnly: true,
+      isF1Eligible: false,
+    };
+  }
+  if (status === "no_sponsorship") {
+    return {
+      status,
+      label: label || "No Sponsorship",
+      badgeVariant: "no_sponsorship",
+      isCitizenOnly: false,
+      isF1Eligible: false,
+    };
+  }
+  return {
+    status,
+    label: label || "Sponsorship Available",
+    badgeVariant: "sponsorship",
+    isCitizenOnly: false,
+    isF1Eligible: true,
+  };
 }
 
 const CITIZEN_REGEX =
@@ -28,32 +58,17 @@ export function getJobSponsorship(job: {
 }): SponsorshipInfo | null {
   if (job.sponsorship_status) {
     if (job.sponsorship_status === "citizenship") {
-      return {
-        status: "citizenship",
-        label: job.sponsorship_label || "US Citizen Required",
-        isCitizenOnly: true,
-        isF1Eligible: false,
-      };
+      return buildSponsorshipInfo("citizenship", job.sponsorship_label);
     }
     if (job.sponsorship_status === "no_sponsorship") {
-      return {
-        status: "no_sponsorship",
-        label: job.sponsorship_label || "No Sponsorship",
-        isCitizenOnly: false,
-        isF1Eligible: false,
-      };
+      return buildSponsorshipInfo("no_sponsorship", job.sponsorship_label);
     }
     if (
       job.sponsorship_status === "sponsorship_available" ||
       job.sponsorship_status === "cpt_opt" ||
       job.sponsorship_status === "h1b"
     ) {
-      return {
-        status: "sponsorship_available",
-        label: job.sponsorship_label || "Sponsorship Available",
-        isCitizenOnly: false,
-        isF1Eligible: true,
-      };
+      return buildSponsorshipInfo("sponsorship_available", job.sponsorship_label);
     }
     return null;
   }
@@ -61,32 +76,17 @@ export function getJobSponsorship(job: {
   const text = `${job.title} ${job.description || ""}`;
 
   if (CITIZEN_REGEX.test(text)) {
-    return {
-      status: "citizenship",
-      label: "US Citizen Required",
-      isCitizenOnly: true,
-      isF1Eligible: false,
-    };
+    return buildSponsorshipInfo("citizenship");
   }
 
   if (SPONSOR_AVAILABLE_REGEX.test(text)) {
-    return {
-      status: "sponsorship_available",
-      label: "Sponsorship Available",
-      isCitizenOnly: false,
-      isF1Eligible: true,
-    };
+    return buildSponsorshipInfo("sponsorship_available");
   }
 
   // Avoid flagging inclusive equal-opportunity phrasing like "with or without sponsorship"
   const scrubbedText = text.replace(WITH_OR_WITHOUT_SPONSOR_REGEX, "");
   if (NO_SPONSOR_REGEX.test(scrubbedText)) {
-    return {
-      status: "no_sponsorship",
-      label: "No Sponsorship",
-      isCitizenOnly: false,
-      isF1Eligible: false,
-    };
+    return buildSponsorshipInfo("no_sponsorship");
   }
 
   // Not explicitly confirmed: leave untagged

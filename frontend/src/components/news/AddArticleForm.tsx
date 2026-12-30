@@ -1,7 +1,6 @@
 "use client";
 
 import { useState } from "react";
-import { newsApi } from "@/lib/api";
 import Alert from "@/components/ui/Alert";
 import { Button } from "@/components/ui/Button";
 import Card from "@/components/ui/Card";
@@ -13,10 +12,7 @@ import { useNewsScrape } from "./useNewsScrape";
 /** Paste a URL to have it crawled and summarized onto the radar. */
 export default function AddArticleForm() {
   const [url, setUrl] = useState("");
-  const scrape = useNewsScrape((u: string) => newsApi.triggerScrape(u), {
-    queuedMessage: "Analyzing article content and generating a summary…",
-    failureMessage: "Couldn't analyze that article.",
-  });
+  const scrape = useNewsScrape();
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

@@ -1,19 +1,10 @@
 import { Clock, ExternalLink, Tag } from "lucide-react";
 import type { NewsArticle } from "@/lib/api";
 import { isSummaryPending } from "@/hooks/useNews";
-import { formatDate } from "@/lib/format";
+import { formatDate, formatTimeAgo } from "@/lib/format";
 import Badge from "@/components/ui/Badge";
 import { cardClasses } from "@/components/ui/Card";
 import Spinner from "@/components/ui/Spinner";
-
-function timeAgo(iso: string, now = Date.now()): string {
-  const minutes = Math.floor((now - new Date(iso).getTime()) / 60_000);
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  return `${Math.floor(hours / 24)}d ago`;
-}
 
 /** One article on the radar; the whole card links to the source. */
 export default function ArticleCard({ article }: { article: NewsArticle }) {
@@ -76,7 +67,7 @@ export default function ArticleCard({ article }: { article: NewsArticle }) {
         ))}
         {article.scraped_at && (
           <span suppressHydrationWarning className="ml-auto font-mono text-label-small text-on-surface-variant tabular-nums">
-            Analyzed {timeAgo(article.scraped_at)}
+            Analyzed {formatTimeAgo(article.scraped_at)}
           </span>
         )}
       </div>

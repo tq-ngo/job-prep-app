@@ -24,7 +24,6 @@ const job: Job = {
 };
 
 function renderPane(props: Partial<Parameters<typeof JobDetailPane>[0]> = {}) {
-  const focusTitleRequestRef = { current: false };
   const onBack = vi.fn();
   const utils = render(
     <JobDetailPane
@@ -33,11 +32,10 @@ function renderPane(props: Partial<Parameters<typeof JobDetailPane>[0]> = {}) {
       loading={false}
       unavailable={false}
       onBack={onBack}
-      focusTitleRequestRef={focusTitleRequestRef}
       {...props}
     />,
   );
-  return { ...utils, onBack, focusTitleRequestRef };
+  return { ...utils, onBack };
 }
 
 describe("JobDetailPane", () => {
@@ -112,19 +110,23 @@ describe("JobDetailPane", () => {
     expect(onBack).toHaveBeenCalledTimes(1);
   });
 
-  it("moves focus to the title only when asked, once", () => {
-    const focusTitleRequestRef = { current: true };
+  it("moves focus to the title only when the declarative focus trigger increments", () => {
     const { rerender } = render(
-      <JobDetailPane job={job} descriptionLoading={false} loading={false} unavailable={false} onBack={() => {}} focusTitleRequestRef={focusTitleRequestRef} />,
+      <JobDetailPane job={job} descriptionLoading={false} loading={false} unavailable={false} onBack={() => {}} focusTitleTrigger={1} />,
     );
     const title = screen.getByRole("heading", { level: 2, name: job.title });
     expect(title).toHaveFocus();
-    expect(focusTitleRequestRef.current).toBe(false);
 
     title.blur();
+    const otherJob = { ...job, id: "other", title: "Other" };
     rerender(
-      <JobDetailPane job={{ ...job, id: "other", title: "Other" }} descriptionLoading={false} loading={false} unavailable={false} onBack={() => {}} focusTitleRequestRef={focusTitleRequestRef} />,
+      <JobDetailPane job={otherJob} descriptionLoading={false} loading={false} unavailable={false} onBack={() => {}} focusTitleTrigger={1} />,
     );
     expect(screen.getByRole("heading", { level: 2, name: "Other" })).not.toHaveFocus();
+
+    rerender(
+      <JobDetailPane job={otherJob} descriptionLoading={false} loading={false} unavailable={false} onBack={() => {}} focusTitleTrigger={2} />,
+    );
+    expect(screen.getByRole("heading", { level: 2, name: "Other" })).toHaveFocus();
   });
 });

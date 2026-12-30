@@ -1,11 +1,10 @@
 "use client";
 
-import { useEffect, useId, useRef, type RefObject } from "react";
+import { useEffect, useId, useRef } from "react";
 import dynamic from "next/dynamic";
 import { ArrowLeft, Briefcase, ExternalLink, SearchX } from "lucide-react";
 import type { Job, JobSummary } from "@/lib/api";
-import { formatDate, formatLocation, formatPay } from "@/lib/format";
-import { getJobSponsorship } from "@/lib/sponsorship";
+import { formatDate, getJobDisplayMeta } from "@/lib/format";
 import Badge from "@/components/ui/Badge";
 import { Button, ButtonLink } from "@/components/ui/Button";
 import { cn } from "@/components/ui/cn";
@@ -37,11 +36,11 @@ interface JobDetailPaneProps {
   /** "Back to results" on small screens, where the pane replaces the list. */
   onBack: () => void;
   /**
-   * Set before a selection change to move focus to the title once the new
-   * job renders: on keyboard selection and on mobile, never for mouse users
-   * browsing the list on desktop.
+   * Monotonically increasing signal to move focus to the title once the job
+   * renders: incremented on keyboard selection and on mobile, never for mouse
+   * users browsing the list on desktop.
    */
-  focusTitleRequestRef: RefObject<boolean>;
+  focusTitleTrigger?: number;
   className?: string;
 }
 
@@ -55,23 +54,27 @@ export default function JobDetailPane({
   loading,
   unavailable,
   onBack,
-  focusTitleRequestRef,
+  focusTitleTrigger = 0,
   className,
 }: JobDetailPaneProps) {
   const titleId = useId();
   const paneRef = useRef<HTMLElement>(null);
   const titleRef = useRef<HTMLHeadingElement>(null);
+  const lastFocusTriggerRef = useRef(0);
   const jobId = job?.id;
 
-  // A new job starts at its top, and takes focus when asked to.
+  // A new job starts at its top.
   useEffect(() => {
     if (!jobId) return;
     paneRef.current?.scrollTo?.({ top: 0 });
-    if (focusTitleRequestRef.current) {
-      focusTitleRequestRef.current = false;
-      titleRef.current?.focus({ preventScroll: true });
-    }
-  }, [jobId, focusTitleRequestRef]);
+  }, [jobId]);
+
+  // Move focus to the title when the declarative focus trigger advances.
+  useEffect(() => {
+    if (!jobId || focusTitleTrigger <= lastFocusTriggerRef.current) return;
+    lastFocusTriggerRef.current = focusTitleTrigger;
+    titleRef.current?.focus({ preventScroll: true });
+  }, [jobId, focusTitleTrigger]);
 
   const backButton = (
     <Button
@@ -105,21 +108,7 @@ export default function JobDetailPane({
   }
 
   const description = "description" in job ? job.description : null;
-  const sponsorship = getJobSponsorship(job);
-  const pay = formatPay(job);
-
-  const workType =
-    job.work_type === "remote" || job.is_remote
-      ? "Remote"
-      : job.work_type === "hybrid"
-        ? "Hybrid"
-        : job.work_type === "onsite"
-          ? "On-site"
-          : job.location?.toLowerCase().includes("remote")
-            ? "Remote"
-            : job.location?.toLowerCase().includes("hybrid")
-              ? "Hybrid"
-              : "On-site";
+  const { pay, location, workType, showRemoteBadge, sponsorship } = getJobDisplayMeta(job);
 
   const metrics = [
     ...(pay
@@ -181,24 +170,16 @@ export default function JobDetailPane({
             <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-on-surface-variant font-sans text-body-small mt-1.5">
               <span className="font-medium text-on-surface">{job.company}</span>
               <span aria-hidden="true">·</span>
-              <span>{formatLocation(job)}</span>
+              <span>{location}</span>
               {pay && (
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono font-medium text-on-surface tabular-nums">{pay}</span>
                 </>
               )}
-              {job.is_remote && job.location && <Badge variant="remote">Remote</Badge>}
-              {sponsorship?.label && (
-                <Badge
-                  variant={
-                    sponsorship.status === "citizenship"
-                      ? "citizenship"
-                      : sponsorship.status === "no_sponsorship"
-                        ? "no_sponsorship"
-                        : "sponsorship"
-                  }
-                >
+              {showRemoteBadge && <Badge variant="remote">Remote</Badge>}
+              {sponsorship && (
+                <Badge variant={sponsorship.badgeVariant}>
                   {sponsorship.label}
                 </Badge>
               )}

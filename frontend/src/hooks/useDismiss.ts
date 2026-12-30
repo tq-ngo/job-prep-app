@@ -1,24 +1,29 @@
-import { useEffect, type RefObject } from "react";
+import { useEffect, useRef, type RefObject } from "react";
 
 /**
- * Close an open popover/menu on Escape (handing focus back to its trigger)
- * or on a pointer press outside `containerRef`.
+ * Close an open popover/menu on Escape (handing focus back to its trigger when
+ * provided) or on a pointer press outside `containerRef`.
  */
 export function useDismiss(
   open: boolean,
   close: () => void,
   containerRef: RefObject<HTMLElement | null>,
-  triggerRef: RefObject<HTMLElement | null>,
+  triggerRef?: RefObject<HTMLElement | null>,
 ) {
+  const closeRef = useRef(close);
+  useEffect(() => {
+    closeRef.current = close;
+  });
+
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      close();
-      triggerRef.current?.focus();
+      closeRef.current();
+      triggerRef?.current?.focus();
     };
     const onPointerDown = (e: PointerEvent) => {
-      if (!containerRef.current?.contains(e.target as Node)) close();
+      if (!containerRef.current?.contains(e.target as Node)) closeRef.current();
     };
     document.addEventListener("keydown", onKeyDown);
     document.addEventListener("pointerdown", onPointerDown);
@@ -26,5 +31,5 @@ export function useDismiss(
       document.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("pointerdown", onPointerDown);
     };
-  }, [open, close, containerRef, triggerRef]);
+  }, [open, containerRef, triggerRef]);
 }

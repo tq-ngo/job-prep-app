@@ -404,22 +404,26 @@ describe("JobFeed selection", () => {
     expect(pushSpy).not.toHaveBeenCalled();
   });
 
-  it("moves focus to the job title on mobile and goes Back to the list", async () => {
+  it("moves focus to the job title on mobile and restores scroll and focus on Back", async () => {
     const back = vi.spyOn(window.history, "back").mockImplementation(() => {
       realReplace(null, "", "/jobs");
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
+    Object.defineProperty(window, "scrollY", { value: 240, configurable: true });
     renderFeed();
     const user = userEvent.setup();
 
     await user.click(link(/Frontend Intern/));
     const title = screen.getByRole("heading", { level: 2, name: "Frontend Intern" });
     await waitFor(() => expect(title).toHaveFocus());
+    expect(window.scrollTo).toHaveBeenCalledWith({ top: 0 });
 
     await user.click(screen.getByRole("button", { name: /back to results/i }));
     expect(back).toHaveBeenCalled();
     expect(window.location.search).toBe("");
+    expect(window.scrollTo).toHaveBeenCalledWith({ top: 240 });
     await waitFor(() => expect(link(/Frontend Intern/)).toHaveFocus());
+    Object.defineProperty(window, "scrollY", { value: 0, configurable: true });
   });
 
   it("pushes the list to history on Back from a deep link so hardware back stays within the app", async () => {
@@ -480,11 +484,83 @@ describe("JobFeed keyboard", () => {
     await waitFor(() => expect(title).toHaveFocus());
   });
 
-  it("leaves focus on the list when a row is clicked with the mouse on desktop", async () => {
+  it("leaves focus on the list when a row is clicked with the mouse on desktop, even after a keyboard open", async () => {
     setViewport(true);
     renderFeed();
+    const user = userEvent.setup();
 
-    await userEvent.setup().click(link(/Frontend Intern/));
-    expect(screen.getByRole("heading", { level: 2, name: "Frontend Intern" })).not.toHaveFocus();
+    link(/Frontend Intern/).focus();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(screen.getByRole("heading", { level: 2, name: "Frontend Intern" })).toHaveFocus());
+
+    await user.click(link(/Backend Intern/));
+    expect(screen.getByRole("heading", { level: 2, name: "Backend Intern" })).not.toHaveFocus();
+
+    link(/Frontend Intern/).focus();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(screen.getByRole("heading", { level: 2, name: "Frontend Intern" })).toHaveFocus());
+  });
+
+  it("dismisses an open filter dropdown on outside pointerdown and returns focus on Escape", async () => {
+    renderFeed();
+    const ue = userEvent.setup();
+    const trigger = screen.getByRole("button", { name: "Category" });
+
+    await ue.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("listbox", { name: "Category" })).toBeInTheDocument();
+
+    fireEvent.pointerDown(document.body);
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("listbox", { name: "Category" })).not.toBeInTheDocument();
+
+    await ue.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+
+    await ue.keyboard("{Escape}");
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(trigger).toHaveFocus();
+  });
+
+  it("fetches skill autocomplete suggestions lazily, caches them, and dismisses on outside pointerdown or Escape", async () => {
+    const getSkillsSpy = vi.spyOn(jobsApi, "getSkills").mockImplementation(async (q) => {
+      if (q === "py") return ["Python", "PyTorch"];
+      return ["Go", "Python"];
+    });
+    const listSpy = vi.spyOn(jobsApi, "list").mockResolvedValue(feed());
+    renderFeed();
+
+    expect(getSkillsSpy).not.toHaveBeenCalled();
+
+    const ue = userEvent.setup();
+    const input = screen.getByRole("combobox", { name: "Filter by skill" });
+    await ue.click(input);
+    await ue.type(input, "py");
+
+    expect(await screen.findByRole("option", { name: "PyTorch" })).toBeInTheDocument();
+    const listbox = screen.getByRole("listbox", { name: "Suggested skills" });
+    expect(within(listbox).getByRole("option", { name: "Python" })).toBeInTheDocument();
+    const callsForPy = getSkillsSpy.mock.calls.filter(([q]) => q === "py").length;
+    expect(callsForPy).toBe(1);
+
+    // Dismiss via outside pointerdown
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByRole("listbox", { name: "Suggested skills" })).not.toBeInTheDocument();
+
+    // Re-open with ArrowDown: cached suggestions appear without refetching "py"
+    await ue.keyboard("{ArrowDown}");
+    expect(await screen.findByRole("listbox", { name: "Suggested skills" })).toBeInTheDocument();
+    expect(getSkillsSpy.mock.calls.filter(([q]) => q === "py")).toHaveLength(1);
+
+    // Escape closes the listbox while keeping focus on the combobox input
+    await ue.keyboard("{Escape}");
+    expect(screen.queryByRole("listbox", { name: "Suggested skills" })).not.toBeInTheDocument();
+    expect(input).toHaveFocus();
+
+    // Selecting a suggestion applies the skill filter
+    await ue.keyboard("{ArrowDown}");
+    await ue.click(within(await screen.findByRole("listbox", { name: "Suggested skills" })).getByRole("option", { name: "Python" }));
+    expect(search().get("skill")).toBe("Python");
+    await waitFor(() => expect(listSpy).toHaveBeenCalledWith(expect.objectContaining({ skill: "Python" })));
   });
 });

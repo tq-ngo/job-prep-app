@@ -1,12 +1,17 @@
 "use client";
 
-import type { KeyboardEvent, MouseEvent } from "react";
+import { useImperativeHandle, useRef, type KeyboardEvent, type MouseEvent, type Ref } from "react";
 import type { JobSummary } from "@/lib/api";
 import { usePrefetchJob } from "@/hooks/useJobs";
 import Skeleton from "@/components/ui/Skeleton";
 import JobListItem from "./JobListItem";
 
+export interface JobListHandle {
+  focusJob: (jobId: string) => void;
+}
+
 interface JobListProps {
+  ref?: Ref<JobListHandle>;
   jobs: JobSummary[];
   /** Explicitly selected job (?jobId=). */
   activeJobId: string | null;
@@ -25,9 +30,20 @@ const KEYS = ["ArrowDown", "ArrowUp", "Home", "End"];
  * first), so Tab moves past 30 results in one step; arrow keys, Home and End
  * move between items.
  */
-export default function JobList({ jobs, activeJobId, defaultJobId, jobHref, onSelect, stale }: JobListProps) {
+export default function JobList({ ref, jobs, activeJobId, defaultJobId, jobHref, onSelect, stale }: JobListProps) {
   const prefetchJob = usePrefetchJob();
+  const itemRefs = useRef(new Map<string, HTMLAnchorElement>());
   const tabbableId = jobs.some((j) => j.id === activeJobId) ? activeJobId : jobs[0]?.id;
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      focusJob: (jobId: string) => {
+        itemRefs.current.get(jobId)?.focus({ preventScroll: true });
+      },
+    }),
+    [],
+  );
 
   const handleKeyDown = (e: KeyboardEvent<HTMLUListElement>) => {
     if (!KEYS.includes(e.key)) return;
@@ -57,6 +73,10 @@ export default function JobList({ jobs, activeJobId, defaultJobId, jobHref, onSe
           tabbable={job.id === tabbableId}
           onSelect={onSelect}
           onPrefetch={prefetchJob}
+          linkRef={(el) => {
+            if (el) itemRefs.current.set(job.id, el);
+            else itemRefs.current.delete(job.id);
+          }}
         />
       ))}
     </ul>

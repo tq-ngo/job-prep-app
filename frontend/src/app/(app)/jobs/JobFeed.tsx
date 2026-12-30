@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useRef } from "react";
 import { Briefcase } from "lucide-react";
-import type { JobListResponse, JobSummary } from "@/lib/api";
+import type { JobListResponse } from "@/lib/api";
 import { hasActiveFilters, type JobFilters } from "@/lib/job-filters";
 import { useJob, useLiveJobsFeed } from "@/hooks/useJobs";
 import { DESKTOP_QUERY, useMediaQuery } from "@/hooks/useMediaQuery";
@@ -12,9 +12,10 @@ import { cn } from "@/components/ui/cn";
 import EmptyState from "@/components/ui/EmptyState";
 import JobDetailPane from "@/components/jobs/JobDetailPane";
 import JobFeedToolbar from "@/components/jobs/JobFeedToolbar";
-import JobList, { JobListSkeleton } from "@/components/jobs/JobList";
+import JobList, { JobListSkeleton, type JobListHandle } from "@/components/jobs/JobList";
 import JobListPagination from "@/components/jobs/JobListPagination";
 import { useJobFeedUrlState } from "@/components/jobs/useJobFeedUrlState";
+import { useJobSelection } from "@/components/jobs/useJobSelection";
 
 interface JobFeedProps {
   initialData?: JobListResponse;
@@ -39,74 +40,30 @@ export default function JobFeed({ initialData, initialDataUpdatedAt, initialFilt
   });
 
   const listPaneRef = useRef<HTMLElement>(null);
-  const scrollListToTop = () => {
+  const jobListRef = useRef<JobListHandle>(null);
+
+  const restoreListFocus = useCallback((jobId: string) => {
+    jobListRef.current?.focusJob(jobId);
+  }, []);
+
+  const handlePage = (page: number) => {
+    setPage(page);
     listPaneRef.current?.scrollTo?.({ top: 0 });
     if (!isDesktop) window.scrollTo({ top: 0 });
   };
 
-  const handlePage = (page: number) => {
-    setPage(page);
-    scrollListToTop();
-  };
-
-  // ── Selection ──────────────────────────────────────────────────────────
-  // With nothing selected, desktop shows the first result without writing to
-  // the URL. Track the first seen job per filter signature during render (same
-  // pattern as SearchBox) so an SSE prepend doesn't yank a reader mid-read and
-  // avoids calling setState inside an effect.
-  const filterSignature = JSON.stringify(listParams);
-  const firstJobId = jobs[0]?.id ?? null;
-  const [pinnedDefault, setPinnedDefault] = useState<{ sig: string; id: string | null }>({
-    sig: filterSignature,
-    id: firstJobId,
+  const { defaultJobId, detailJobId, selectedRow, focusTitleTrigger, handleSelect, handleBack } = useJobSelection({
+    jobs,
+    listParams,
+    activeJobId,
+    isDesktop,
+    openJob,
+    closeJob,
+    onRestoreListFocus: restoreListFocus,
   });
 
-  const pinnedStillVisible =
-    pinnedDefault.sig === filterSignature &&
-    pinnedDefault.id !== null &&
-    jobs.some((j) => j.id === pinnedDefault.id);
-
-  const stableFirstId = pinnedStillVisible ? pinnedDefault.id : firstJobId;
-
-  if (pinnedDefault.sig !== filterSignature || (!pinnedStillVisible && pinnedDefault.id !== firstJobId)) {
-    setPinnedDefault({ sig: filterSignature, id: firstJobId });
-  }
-
-  const defaultJobId = !activeJobId && isDesktop ? stableFirstId : null;
-  const shownId = activeJobId ?? stableFirstId;
-  const row = jobs.find((j) => j.id === shownId);
-  const detail = useJob(activeJobId ?? defaultJobId, row);
-  const shownJob = detail.data ?? row ?? null;
-
-  const focusTitleRequestRef = useRef(false);
-  const listScrollY = useRef(0);
-  const openedFromList = useRef(false);
-
-  const handleSelect = (job: JobSummary, e: MouseEvent<HTMLAnchorElement>) => {
-    focusTitleRequestRef.current = e.detail === 0 || !isDesktop;
-    listScrollY.current = window.scrollY;
-    openedFromList.current = true;
-    openJob(job.id);
-  };
-
-  const handleBack = () => {
-    if (openedFromList.current) window.history.back();
-    else closeJob("push");
-  };
-
-  const prevActiveJobId = useRef(activeJobId);
-  useEffect(() => {
-    const prev = prevActiveJobId.current;
-    prevActiveJobId.current = activeJobId;
-    if (activeJobId || !prev) {
-      if (activeJobId && !prev && !isDesktop) window.scrollTo({ top: 0 });
-      return;
-    }
-    openedFromList.current = false;
-    if (isDesktop) return;
-    window.scrollTo({ top: listScrollY.current });
-    document.querySelector<HTMLElement>(`a[data-job-id="${CSS.escape(prev)}"]`)?.focus({ preventScroll: true });
-  }, [activeJobId, isDesktop]);
+  const detail = useJob(detailJobId, selectedRow);
+  const shownJob = detail.data ?? selectedRow ?? null;
 
   const totalLabel = data
     ? `${data.total}${data.capped ? "+" : ""} roles`
@@ -181,6 +138,7 @@ export default function JobFeed({ initialData, initialDataUpdatedAt, initialFilt
           ) : (
             <>
               <JobList
+                ref={jobListRef}
                 jobs={jobs}
                 activeJobId={activeJobId}
                 defaultJobId={defaultJobId}
@@ -206,9 +164,9 @@ export default function JobFeed({ initialData, initialDataUpdatedAt, initialFilt
           job={shownJob}
           descriptionLoading={detail.isPlaceholderData || (!detail.data && !detail.isError)}
           loading={isLoading || (!!activeJobId && !shownJob && !detail.isError)}
-          unavailable={!!activeJobId && detail.isError && !row}
+          unavailable={!!activeJobId && detail.isError && !selectedRow}
           onBack={handleBack}
-          focusTitleRequestRef={focusTitleRequestRef}
+          focusTitleTrigger={focusTitleTrigger}
         />
       </div>
     </div>

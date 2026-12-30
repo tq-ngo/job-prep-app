@@ -116,6 +116,9 @@ describe("Edge Route Proxy (src/proxy.ts)", () => {
     expect(res.headers.get("location")).toContain("/api/v1/auth/resume?next=%2Fjobs");
     const guard = res.cookies.get("auth_resume_attempt");
     expect(guard?.value).toBe("1");
+    expect(guard?.maxAge).toBe(15);
+    expect(guard?.httpOnly).toBe(true);
+    expect(guard?.sameSite).toBe("lax");
     expect(guard?.secure).toBe(true);
     expect(res.headers.get("cache-control")).toBe("private, no-store");
   });
@@ -128,6 +131,20 @@ describe("Edge Route Proxy (src/proxy.ts)", () => {
     const res = await proxy(req);
     expect(res.status).toBe(307);
     expect(res.headers.get("location")).toContain("/login?next=%2Fjobs");
+    expect(res.cookies.get("auth_resume_attempt")?.value).toBe("");
+    expect(res.headers.get("cache-control")).toBe("private, no-store");
+  });
+
+  it("redirects to /login and clears stale auth_resume_attempt when csrf_token is absent", async () => {
+    const req = new NextRequest("http://localhost:3000/jobs", {
+      headers: { cookie: `auth_resume_attempt=1` },
+    });
+
+    const res = await proxy(req);
+    expect(res.status).toBe(307);
+    expect(res.headers.get("location")).toContain("/login?next=%2Fjobs");
+    expect(res.cookies.get("auth_resume_attempt")?.value).toBe("");
+    expect(res.headers.get("cache-control")).toBe("private, no-store");
   });
 
   it("returns 204 No Content for router prefetch even without csrf_token (including Sec-Purpose)", async () => {

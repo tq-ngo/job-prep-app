@@ -3,11 +3,7 @@ import { redirect } from "next/navigation";
 import DashboardNavbar from "@/components/DashboardNavbar";
 import SkipLink from "@/components/SkipLink";
 import { AuthProvider } from "@/context/AuthContext";
-import {
-  buildAuthResumeUrl,
-  CSRF_COOKIE_NAME,
-  RESUME_GUARD_COOKIE_NAME,
-} from "@/lib/auth-cookies";
+import { resolveUnauthenticatedRedirect } from "@/lib/auth-cookies";
 import { resolveServerSession } from "@/lib/server-api";
 import { PATHNAME_HEADER, SESSION_INVALID_REASON } from "@/proxy";
 import { safeNextPath } from "@/lib/urls";
@@ -18,13 +14,10 @@ export default async function ProtectedLayout({ children }: { children: React.Re
   if (session.status === "unauthenticated") {
     const [headerList, cookieStore] = await Promise.all([headers(), cookies()]);
     const pathname = safeNextPath(headerList.get(PATHNAME_HEADER), "/jobs");
-    const hasRefreshHint = typeof cookieStore.has === "function"
-      ? cookieStore.has(CSRF_COOKIE_NAME) && !cookieStore.has(RESUME_GUARD_COOKIE_NAME)
-      : false;
-    if (hasRefreshHint) {
-      redirect(buildAuthResumeUrl(pathname));
-    }
-    redirect(`/login?next=${encodeURIComponent(pathname)}&reason=${SESSION_INVALID_REASON}`);
+    const target = resolveUnauthenticatedRedirect(cookieStore, pathname, {
+      loginReason: SESSION_INVALID_REASON,
+    });
+    redirect(target.url);
   }
 
   if (session.status === "unavailable") {
