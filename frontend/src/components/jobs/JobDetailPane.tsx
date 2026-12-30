@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, type RefObject } from "react";
+import { useEffect, useId, useRef } from "react";
 import dynamic from "next/dynamic";
 import { ArrowLeft, Briefcase, ExternalLink, SearchX } from "lucide-react";
 import type { Job, JobSummary } from "@/lib/api";
@@ -37,11 +37,11 @@ interface JobDetailPaneProps {
   /** "Back to results" on small screens, where the pane replaces the list. */
   onBack: () => void;
   /**
-   * Set before a selection change to move focus to the title once the new
-   * job renders: on keyboard selection and on mobile, never for mouse users
-   * browsing the list on desktop.
+   * Monotonically increasing signal to move focus to the title once the job
+   * renders: incremented on keyboard selection and on mobile, never for mouse
+   * users browsing the list on desktop.
    */
-  focusTitleRequestRef: RefObject<boolean>;
+  focusTitleTrigger?: number;
   className?: string;
 }
 
@@ -55,23 +55,27 @@ export default function JobDetailPane({
   loading,
   unavailable,
   onBack,
-  focusTitleRequestRef,
+  focusTitleTrigger = 0,
   className,
 }: JobDetailPaneProps) {
   const titleId = useId();
   const paneRef = useRef<HTMLElement>(null);
   const titleRef = useRef<HTMLHeadingElement>(null);
+  const lastFocusTriggerRef = useRef(0);
   const jobId = job?.id;
 
-  // A new job starts at its top, and takes focus when asked to.
+  // A new job starts at its top.
   useEffect(() => {
     if (!jobId) return;
     paneRef.current?.scrollTo?.({ top: 0 });
-    if (focusTitleRequestRef.current) {
-      focusTitleRequestRef.current = false;
-      titleRef.current?.focus({ preventScroll: true });
-    }
-  }, [jobId, focusTitleRequestRef]);
+  }, [jobId]);
+
+  // Move focus to the title when the declarative focus trigger advances.
+  useEffect(() => {
+    if (!jobId || focusTitleTrigger <= lastFocusTriggerRef.current) return;
+    lastFocusTriggerRef.current = focusTitleTrigger;
+    titleRef.current?.focus({ preventScroll: true });
+  }, [jobId, focusTitleTrigger]);
 
   const backButton = (
     <Button

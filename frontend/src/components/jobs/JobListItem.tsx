@@ -1,6 +1,6 @@
 "use client";
 
-import type { MouseEvent } from "react";
+import type { MouseEvent, Ref } from "react";
 import type { JobSummary } from "@/lib/api";
 import { formatLocation, formatPay, formatPostedAgo } from "@/lib/format";
 import { getJobSponsorship } from "@/lib/sponsorship";
@@ -19,6 +19,7 @@ interface JobListItemProps {
   tabbable: boolean;
   onSelect: (job: JobSummary, e: MouseEvent<HTMLAnchorElement>) => void;
   onPrefetch: (id: string) => void;
+  linkRef?: Ref<HTMLAnchorElement>;
 }
 
 /**
@@ -33,6 +34,7 @@ export default function JobListItem({
   tabbable,
   onSelect,
   onPrefetch,
+  linkRef,
 }: JobListItemProps) {
   const skills = job.skills?.slice(0, 3) ?? [];
   const sponsorship = getJobSponsorship(job);
@@ -50,9 +52,9 @@ export default function JobListItem({
   return (
     <li>
       <a
+        ref={linkRef}
         href={href}
         data-job-link
-        data-job-id={job.id}
         tabIndex={tabbable ? 0 : -1}
         aria-current={isActive ? "true" : undefined}
         onClick={handleClick}
