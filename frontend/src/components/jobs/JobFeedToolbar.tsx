@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { ArrowUpDown, Check, Search, SlidersHorizontal, X } from "lucide-react";
 import {
   CATEGORIES,
@@ -11,12 +12,15 @@ import {
   type JobFilters,
 } from "@/lib/job-filters";
 import { jobsApi } from "@/lib/api";
+import { useDismiss } from "@/hooks/useDismiss";
 import Badge from "@/components/ui/Badge";
 import { cn } from "@/components/ui/cn";
 import { Input } from "@/components/ui/Input";
 import FilterDropdown from "@/components/ui/FilterDropdown";
 
 const SEARCH_DEBOUNCE_MS = 250;
+const SKILL_DEBOUNCE_MS = 150;
+const SKILLS_STALE_TIME = 1000 * 60 * 5;
 
 /**
  * Search input that writes to the URL after a pause, and follows the URL
@@ -70,7 +74,7 @@ function SkillAutocompleteInput({
 }) {
   const [query, setQuery] = useState(value);
   const [prevValue, setPrevValue] = useState(value);
-  const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [debouncedQuery, setDebouncedQuery] = useState(value.trim());
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -79,40 +83,35 @@ function SkillAutocompleteInput({
   if (value !== prevValue) {
     setPrevValue(value);
     setQuery(value);
+    setDebouncedQuery(value.trim());
   }
 
   useEffect(() => {
-    if (!open) return;
-    let active = true;
-    const timer = setTimeout(async () => {
-      try {
-        const list = await jobsApi.getSkills(query.trim());
-        if (active) {
-          setSuggestions(list);
-          setActiveIndex(-1);
-        }
-      } catch {
-        if (active) setSuggestions([]);
-      }
-    }, 150);
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, [open, query]);
+    const trimmed = query.trim();
+    if (trimmed === debouncedQuery) return;
+    const timer = setTimeout(() => setDebouncedQuery(trimmed), SKILL_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [query, debouncedQuery]);
 
-  useEffect(() => {
-    function handleClickOutside(e: MouseEvent) {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    }
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, []);
+  const { data: suggestions = [] } = useQuery({
+    queryKey: ["skills", debouncedQuery],
+    queryFn: () => jobsApi.getSkills(debouncedQuery),
+    enabled: open,
+    staleTime: SKILLS_STALE_TIME,
+  });
+
+  useDismiss(
+    open,
+    () => {
+      setOpen(false);
+      setActiveIndex(-1);
+    },
+    containerRef,
+  );
 
   const handleSelect = (s: string) => {
     setQuery(s);
+    setDebouncedQuery(s.trim());
     setOpen(false);
     setActiveIndex(-1);
     onSelectSkill(s);
@@ -141,9 +140,6 @@ function SkillAutocompleteInput({
         e.preventDefault();
         handleSelect(query.trim());
       }
-    } else if (e.key === "Escape") {
-      setOpen(false);
-      setActiveIndex(-1);
     }
   };
 
@@ -164,6 +160,7 @@ function SkillAutocompleteInput({
           value={query}
           onChange={(e) => {
             setQuery(e.target.value);
+            setActiveIndex(-1);
             setOpen(true);
           }}
           onFocus={() => setOpen(true)}

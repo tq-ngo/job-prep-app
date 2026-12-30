@@ -2,6 +2,7 @@
 
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Check, ChevronDown } from "lucide-react";
+import { useDismiss } from "@/hooks/useDismiss";
 import { cn } from "./cn";
 
 export interface FilterOption {
@@ -50,17 +51,7 @@ export default function FilterDropdown({
     items.findIndex((o) => o.value === value),
   );
 
-  useEffect(() => {
-    function handleClickOutside(e: MouseEvent) {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    }
-    if (open) {
-      document.addEventListener("mousedown", handleClickOutside);
-      return () => document.removeEventListener("mousedown", handleClickOutside);
-    }
-  }, [open]);
+  useDismiss(open, () => setOpen(false), containerRef, triggerRef);
 
   const closeAndReturnFocus = () => {
     setOpen(false);
