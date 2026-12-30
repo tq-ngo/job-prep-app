@@ -28,6 +28,7 @@ def test_sse_routes_use_injected_redis_and_lazy_session_factory():
         sig = inspect.signature(endpoint)
         assert "session" not in sig.parameters
         assert "state_redis" in sig.parameters
+        assert "cache_redis" in sig.parameters
         assert "session_factory" in sig.parameters
 
     factory = get_sse_session_factory()
@@ -116,3 +117,55 @@ async def test_job_event_generator_replays_deduplicates_filters_and_releases_slo
     # Slot was released on close, so all MAX_STREAMS_PER_USER slots are available again.
     for i in range(MAX_STREAMS_PER_USER):
         assert await acquire_stream_slot(fake_redis, "u@example.com", f"after-{i}") is True
+
+
+@pytest.mark.unit
+async def test_sse_auth_uses_injected_redis_without_global_fallback(
+    monkeypatch, mock_db_session, test_user
+):
+    from contextlib import asynccontextmanager
+    import fakeredis.aioredis as fakeredis
+    from app.api.v1.sse import _check_session_active, _verify_sse_caller
+    from app.core import redis as redis_module
+    from app.core.security import create_access_token, new_token_family
+
+    async def _forbid_global():
+        raise AssertionError("SSE auth must use injected Redis, not global pools")
+
+    monkeypatch.setattr(redis_module, "get_redis_pool", _forbid_global)
+    monkeypatch.setattr(redis_module, "get_cache_redis", _forbid_global)
+
+    state_redis = fakeredis.FakeRedis(decode_responses=True)
+    cache_redis = fakeredis.FakeRedis(decode_responses=True)
+    token, _, _ = create_access_token(
+        test_user.email, new_token_family(), token_version=test_user.token_version
+    )
+
+    @asynccontextmanager
+    async def _session_factory():
+        yield mock_db_session
+
+    try:
+        payload, stream_id = await _verify_sse_caller(
+            token,
+            state_redis=state_redis,
+            cache_redis=cache_redis,
+            session_factory=_session_factory,
+        )
+        assert payload["sub"] == test_user.email
+        assert stream_id
+
+        # Profile was cached in cache_redis (not state_redis) and periodic recheck
+        # succeeds using only the injected Redis clients.
+        assert await cache_redis.get(f"user:profile:{test_user.email}") is not None
+        assert await state_redis.get(f"user:profile:{test_user.email}") is None
+
+        await _check_session_active(
+            token,
+            state_redis=state_redis,
+            cache_redis=cache_redis,
+            session_factory=_session_factory,
+        )
+    finally:
+        await state_redis.aclose()
+        await cache_redis.aclose()

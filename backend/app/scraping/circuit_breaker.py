@@ -1,12 +1,10 @@
-import asyncio
 import time
 import logging
-import weakref
 from enum import Enum
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 from app.core.metrics import record_circuit_breaker_open
-from app.core.redis import create_worker_redis
+from app.core.redis import PerLoopRedisCache, create_worker_redis
 
 logger = logging.getLogger(__name__)
 
@@ -43,30 +41,16 @@ class CircuitBreaker:
         redis_factory: Optional[Callable[[], Any]] = None,
         clock: Callable[[], float] = time.time,
     ):
-        self._redis = redis
-        self._redis_factory = redis_factory or create_worker_redis
         self._clock = clock
-        self._redis_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, object]" = (
-            weakref.WeakKeyDictionary()
+        self._redis_cache = PerLoopRedisCache(
+            redis_factory or create_worker_redis,
+            redis=redis,
+            allow_outside_loop=True,
         )
-        self._fallback_redis = None
 
     def _get_redis(self):
         """Return the configured Redis client, or this event loop's client on first use."""
-        if self._redis is not None:
-            return self._redis
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            if self._fallback_redis is None:
-                self._fallback_redis = self._redis_factory()
-            return self._fallback_redis
-
-        client = self._redis_by_loop.get(loop)
-        if client is None:
-            client = self._redis_factory()
-            self._redis_by_loop[loop] = client
-        return client
+        return self._redis_cache.get()
 
     async def get_status(self, domain: str) -> CircuitStatus:
         """Fetch current circuit state from Redis."""

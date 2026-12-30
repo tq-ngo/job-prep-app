@@ -325,10 +325,10 @@ def test_ats_host_matching_enforces_dot_boundary():
 @pytest.mark.unit
 def test_url_guard_rejects_non_web_ports():
     public = ipaddress.ip_address("93.184.216.34")
-    with patch("app.core.url_guard._resolve", return_value=[public]):
-        assert resolve_crawl_target("https://example.com/a").port == 443
-        with pytest.raises(UnsafeUrlError, match="not allowed"):
-            resolve_crawl_target("http://example.com:6379/")
+    resolver = lambda _host: [public]
+    assert resolve_crawl_target("https://example.com/a", resolver=resolver).port == 443
+    with pytest.raises(UnsafeUrlError, match="not allowed"):
+        resolve_crawl_target("http://example.com:6379/", resolver=resolver)
 
 
 @pytest.mark.unit
@@ -341,12 +341,15 @@ async def test_http_scraper_strips_cookie_on_cross_host_redirect():
         record_success=AsyncMock(),
         record_failure=AsyncMock(),
     )
-    with patch("app.core.url_guard._resolve", return_value=[public]), patch(
-        "app.scraping.http_scraper.circuit_breaker", cb
-    ), patch("app.scraping.http_scraper.requests.get", side_effect=[r1, r2]) as get:
-        out = await TLSImpersonateScraper().fetch_page(
-            "https://linkedin.com/jobs", headers={"Cookie": "li_at=SECRET"}
-        )
+    get = MagicMock(side_effect=[r1, r2])
+    scraper = TLSImpersonateScraper(
+        transport=get,
+        resolver=lambda _host: [public],
+        circuit_breaker=cb,
+    )
+    out = await scraper.fetch_page(
+        "https://linkedin.com/jobs", headers={"Cookie": "li_at=SECRET"}
+    )
 
     assert out == "ok"
     assert "Cookie" in get.call_args_list[0].kwargs["headers"]

@@ -1,5 +1,4 @@
 import asyncio
-from contextlib import asynccontextmanager
 import logging
 import os
 import re
@@ -22,7 +21,7 @@ from app.core.datetime_utils import utc_now
 from app.core.enrichment_claim import JOB_CLAIMS, tasks_per_minute as _tasks_per_minute
 from app.core.events import KIND_ENRICHED, job_event_payload, publish_job_event
 from app.core.locks import distributed_lock
-from app.core.redis import create_worker_cache_redis, create_worker_redis
+from app.core.redis import worker_cache_redis_ctx, worker_redis_ctx
 from app.models.job import Job
 from app.schemas.job import JobCreate
 from app.scraping.db_sync import DatabaseSyncService
@@ -71,11 +70,9 @@ def scrape_github(self):
 async def _scrape_github(self, task_id: str = None):
     logger.info("[%s] Starting Github scrape", task_id or self.request.id)
 
-    redis = create_worker_redis()
-    cache_redis = create_worker_cache_redis()
     lock_key = "scrape_lock:github"
 
-    try:
+    async with worker_redis_ctx() as redis, worker_cache_redis_ctx() as cache_redis:
         async with distributed_lock(redis, lock_key, SCRAPE_LOCK_TTL_SECONDS) as acquired:
             if not acquired:
                 logger.info("[%s] GitHub scrape already running — skipping (lock held)", task_id)
@@ -123,9 +120,6 @@ async def _scrape_github(self, task_id: str = None):
             except Exception as exc:
                 logger.error("GitHub scrape failed: %s", exc, exc_info=True)
                 raise self.retry(exc=exc, countdown=60 * (2 ** self.request.retries))
-    finally:
-        await redis.aclose(close_connection_pool=True)
-        await cache_redis.aclose(close_connection_pool=True)
 
 
 @celery_app.task(
@@ -241,10 +235,9 @@ async def _record_linkedin_run_outcome(redis, *, task_id: str, found_jobs: bool)
 async def _scrape_linkedin(self, search_url: str, task_id: str = None):
     effective_task_id = str(task_id or self.request.id or "linkedin")
     logger.info("[%s] Starting LinkedIn scrape for %s", effective_task_id, search_url)
-    redis = create_worker_redis()
     lock_key = "scrape_lock:linkedin"
 
-    try:
+    async with worker_redis_ctx() as redis:
         async with distributed_lock(redis, lock_key, SCRAPE_LOCK_TTL_SECONDS) as acquired:
             if not acquired:
                 logger.info("[%s] LinkedIn scrape already running — skipping (lock held)", effective_task_id)
@@ -319,22 +312,9 @@ async def _scrape_linkedin(self, search_url: str, task_id: str = None):
             except Exception as exc:
                 logger.error("LinkedIn scrape failed: %s", exc, exc_info=True)
                 raise self.retry(exc=exc, countdown=120)
-    finally:
-        await redis.aclose(close_connection_pool=True)
 
 
 # ── AI enrichment ────────────────────────────────────────────────────────
-
-@asynccontextmanager
-async def _job_worker_redis_ctx():
-    redis = create_worker_redis()
-    try:
-        yield redis
-    finally:
-        try:
-            await redis.aclose(close_connection_pool=True)
-        except TypeError:
-            await redis.aclose()
 
 
 @celery_app.task(
@@ -419,7 +399,7 @@ async def _enrich_job_with_ai(self, job_id: str, claim: Optional[str] = None, ta
         claim=claim,
         task=self,
         session_factory=create_worker_session_ctx,
-        redis_factory=_job_worker_redis_ctx,
+        redis_factory=worker_redis_ctx,
         snapshot_fn=_snapshot,
         work_fn=_work,
         missing_result="missing",
@@ -521,9 +501,8 @@ def backfill_descriptions(self, batch_size: int = 50):
 
 
 async def _backfill_descriptions(self, batch_size: int = 50):
-    redis = create_worker_redis()
     lock_key = "scrape_lock:backfill_descriptions"
-    try:
+    async with worker_redis_ctx() as redis:
         async with distributed_lock(redis, lock_key, BACKFILL_LOCK_TTL_SECONDS) as acquired:
             if not acquired:
                 logger.info("Backfill already running — skipping (lock held)")
@@ -580,5 +559,3 @@ async def _backfill_descriptions(self, batch_size: int = 50):
 
             logger.info("Backfill: %d/%d rows gained a description", filled, len(rows))
             return f"Backfilled {filled}/{len(rows)}, requeued {requeued} for enrichment"
-    finally:
-        await redis.aclose(close_connection_pool=True)

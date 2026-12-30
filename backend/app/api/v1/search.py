@@ -9,11 +9,7 @@ from sqlalchemy.orm import defer
 from sqlmodel import func, select
 
 from app.ai.embedder import generate_embedding
-from app.ai.gemini_client import (
-    GeminiTransientError,
-    acquire_gemini_slots,
-    set_daily_quota_cooldown,
-)
+from app.ai.gemini_client import GeminiTransientError
 from app.api.v1.auth import get_current_user
 from app.config import settings
 from app.core.cache import get_or_load_json
@@ -56,15 +52,12 @@ async def _query_embedding(
     )
 
     async def _load_embedding() -> list[float]:
-        await acquire_gemini_slots(state_redis, 1, priority="search")
-        try:
-            embedding = await generate_embedding(normalized, task_type="RETRIEVAL_QUERY")
-        except GeminiTransientError as exc:
-            if exc.is_daily_quota:
-                await set_daily_quota_cooldown(
-                    state_redis, exc.retry_after or 900, scope="search"
-                )
-            raise
+        embedding = await generate_embedding(
+            normalized,
+            task_type="RETRIEVAL_QUERY",
+            redis=state_redis,
+            priority="search",
+        )
         return list(embedding)
 
     return await get_or_load_json(
