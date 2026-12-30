@@ -1,8 +1,21 @@
 import { renderHook, waitFor, act } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { useJobs, useJob, usePrefetchJob, jobQueryKey } from "@/hooks/useJobs";
+import { useLiveJobsFeed, useJob, usePrefetchJob, jobQueryKey } from "@/hooks/useJobs";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { jobsApi, JobListResponse, Job, JobSummary } from "@/lib/api";
+import type { JobFilters } from "@/lib/job-filters";
+
+const defaultFilters: JobFilters = {
+  q: "",
+  category: "",
+  source: "",
+  work_type: "",
+  sponsorship: "",
+  skill: "",
+  sort_by: "date",
+  remote: false,
+  page: 1,
+};
 
 function createWrapper() {
   const queryClient = new QueryClient({
@@ -41,7 +54,7 @@ describe("Jobs Hooks (src/hooks/useJobs.ts)", () => {
     vi.restoreAllMocks();
   });
 
-  describe("useJobs", () => {
+  describe("useLiveJobsFeed", () => {
     it("fetches job list successfully", async () => {
       const mockList: JobListResponse = {
         items: [
@@ -70,14 +83,14 @@ describe("Jobs Hooks (src/hooks/useJobs.ts)", () => {
       vi.spyOn(jobsApi, "list").mockResolvedValueOnce(mockList);
       const { wrapper } = createWrapper();
 
-      const { result } = renderHook(() => useJobs({ page: 1 }), { wrapper });
+      const { result } = renderHook(() => useLiveJobsFeed(defaultFilters), { wrapper });
 
       await waitFor(() => expect(result.current.isSuccess).toBe(true));
-      expect(result.current.data?.items).toHaveLength(1);
-      expect(result.current.data?.items[0].company).toBe("Figma");
+      expect(result.current.jobs).toHaveLength(1);
+      expect(result.current.jobs[0].company).toBe("Figma");
     });
 
-    it("respects initialData passed from SSR", () => {
+    it("respects initialData passed from SSR when initialFilters match", () => {
       const initialData: JobListResponse = {
         items: [],
         total: 0,
@@ -88,16 +101,15 @@ describe("Jobs Hooks (src/hooks/useJobs.ts)", () => {
 
       const { wrapper } = createWrapper();
       const { result } = renderHook(
-        () => useJobs({ page: 1 }, { initialData }),
-        { wrapper }
+        () => useLiveJobsFeed(defaultFilters, { initialData, initialFilters: defaultFilters }),
+        { wrapper },
       );
 
       expect(result.current.data).toEqual(initialData);
+      expect(result.current.jobs).toEqual([]);
       expect(result.current.isLoading).toBe(false);
     });
-  });
 
-  describe("useJobs paging", () => {
     it("keeps the previous page visible while the next one loads", async () => {
       const page = (n: number): JobListResponse => ({
         items: [{ ...baseItem, id: `job-p${n}`, title: `Role on page ${n}` }],
@@ -112,20 +124,23 @@ describe("Jobs Hooks (src/hooks/useJobs.ts)", () => {
         .mockImplementationOnce(() => new Promise((r) => (resolvePage2 = r)));
       const { wrapper } = createWrapper();
 
-      const { result, rerender } = renderHook(({ p }) => useJobs({ page: p }), {
-        wrapper,
-        initialProps: { p: 1 },
-      });
+      const { result, rerender } = renderHook(
+        ({ p }) => useLiveJobsFeed({ ...defaultFilters, page: p }),
+        {
+          wrapper,
+          initialProps: { p: 1 },
+        },
+      );
       await waitFor(() => expect(result.current.data?.page).toBe(1));
 
       rerender({ p: 2 });
       // Still page 1's rows, flagged as placeholders; never back to loading.
       expect(result.current.isLoading).toBe(false);
       expect(result.current.isPlaceholderData).toBe(true);
-      expect(result.current.data?.items[0].id).toBe("job-p1");
+      expect(result.current.jobs[0].id).toBe("job-p1");
 
       await act(async () => resolvePage2(page(2)));
-      await waitFor(() => expect(result.current.data?.items[0].id).toBe("job-p2"));
+      await waitFor(() => expect(result.current.jobs[0].id).toBe("job-p2"));
       expect(result.current.isPlaceholderData).toBe(false);
     });
   });
