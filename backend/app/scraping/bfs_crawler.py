@@ -57,7 +57,7 @@ class BFSNewsCrawler:
         When `session` is omitted, opens short-lived worker sessions only around
         DB reads/writes so no Postgres transaction is ever held open across
         HTTP scraping I/O.
-        NOTE: Circuit breaker admission is owned exclusively by http_scraper.fetch()
+        NOTE: Circuit breaker admission is owned exclusively by http_scraper.fetch_page()
         so HALF_OPEN probe locks are never double-claimed and self-deadlocked.
         """
         @asynccontextmanager
@@ -91,11 +91,9 @@ class BFSNewsCrawler:
                     continue
 
             try:
-                response = await http_scraper.fetch(url)
-                if response is None:
+                html = await http_scraper.fetch_page(url)
+                if html is None:
                     continue
-
-                html = response.text
 
                 # Depth-0 seed URLs are index pages (e.g. /news); only persist
                 # linked articles (depth > 0) as NewsArticle rows.

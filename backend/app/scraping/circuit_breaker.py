@@ -4,6 +4,7 @@ import logging
 import weakref
 from enum import Enum
 from dataclasses import dataclass
+from typing import Any, Callable, Optional
 from app.core.metrics import record_circuit_breaker_open
 from app.core.redis import create_worker_redis
 
@@ -35,24 +36,35 @@ OPEN_DOMAINS_SET_KEY = f"{CB_PREFIX}:open_domains"
 class CircuitBreaker:
     """Redis-backed per-domain circuit breaker."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        redis: Any = None,
+        redis_factory: Optional[Callable[[], Any]] = None,
+        clock: Callable[[], float] = time.time,
+    ):
+        self._redis = redis
+        self._redis_factory = redis_factory or create_worker_redis
+        self._clock = clock
         self._redis_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, object]" = (
             weakref.WeakKeyDictionary()
         )
         self._fallback_redis = None
 
     def _get_redis(self):
-        """Return this event loop's Redis client, creating it on first use."""
+        """Return the configured Redis client, or this event loop's client on first use."""
+        if self._redis is not None:
+            return self._redis
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             if self._fallback_redis is None:
-                self._fallback_redis = create_worker_redis()
+                self._fallback_redis = self._redis_factory()
             return self._fallback_redis
 
         client = self._redis_by_loop.get(loop)
         if client is None:
-            client = create_worker_redis()
+            client = self._redis_factory()
             self._redis_by_loop[loop] = client
         return client
 
@@ -84,7 +96,7 @@ class CircuitBreaker:
             return True
 
         if status.state == CircuitState.OPEN:
-            elapsed = time.time() - (status.opened_at or 0)
+            elapsed = self._clock() - (status.opened_at or 0)
             if elapsed >= OPEN_DURATION_SECONDS:
                 await self._set_state(domain, CircuitState.HALF_OPEN)
                 logger.info("Circuit HALF_OPEN for %s — testing", domain)
@@ -145,7 +157,7 @@ class CircuitBreaker:
         redis = self._get_redis()
         async with redis.pipeline(transaction=True) as pipe:
             pipe.set(f"{CB_PREFIX}:{domain}:state", CircuitState.OPEN.value, ex=STATE_TTL_SECONDS)
-            pipe.set(f"{CB_PREFIX}:{domain}:opened_at", str(time.time()), ex=STATE_TTL_SECONDS)
+            pipe.set(f"{CB_PREFIX}:{domain}:opened_at", str(self._clock()), ex=STATE_TTL_SECONDS)
             pipe.delete(f"{CB_PREFIX}:{domain}:probe")
             pipe.sadd(OPEN_DOMAINS_SET_KEY, domain)
             pipe.expire(OPEN_DOMAINS_SET_KEY, STATE_TTL_SECONDS)
