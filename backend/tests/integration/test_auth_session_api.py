@@ -1,22 +1,23 @@
 """Refresh rotation, the multi-tab grace window, theft detection and /resume."""
-import functools
-
 import pytest
 from httpx import AsyncClient
 
-from app.api.v1 import auth as auth_module
 from app.core.auth_cookies import ACCESS_COOKIE, CSRF_COOKIE, REFRESH_COOKIE
-from app.core.security import TOKEN_TYPE_REFRESH, decode_token
+from app.core.session_auth import SessionConfig, get_session_config
+from app.main import app
 
 
-@pytest.fixture(autouse=True)
-def fast_rotation_wait(monkeypatch):
-    # The real wait polls for up to 3s for a concurrent minter to finish.
-    monkeypatch.setattr(
-        auth_module,
-        "await_rotation_result",
-        functools.partial(auth_module.await_rotation_result, timeout=0.05, interval=0.01),
+@pytest.fixture
+def fast_session_config(client: AsyncClient):
+    """Override session wait timing cleanly via FastAPI dependency injection."""
+    config = SessionConfig(
+        rotation_grace_seconds=30,
+        rotation_wait_timeout=0.05,
+        rotation_wait_interval=0.01,
     )
+    app.dependency_overrides[get_session_config] = lambda: config
+    yield config
+    app.dependency_overrides.pop(get_session_config, None)
 
 
 async def _refresh(client: AsyncClient, refresh_token: str, csrf: str = "c"):
@@ -30,7 +31,7 @@ async def _refresh(client: AsyncClient, refresh_token: str, csrf: str = "c"):
 
 @pytest.mark.integration
 async def test_refresh_rotates_and_grace_window_returns_same_pair(
-    client: AsyncClient, auth_headers
+    client: AsyncClient, auth_headers, fast_session_config
 ):
     old_refresh = auth_headers["cookies"][REFRESH_COOKIE]
 
@@ -48,23 +49,30 @@ async def test_refresh_rotates_and_grace_window_returns_same_pair(
 
 @pytest.mark.integration
 async def test_reuse_after_grace_revokes_the_family(
-    client: AsyncClient, auth_headers, fake_redis
+    client: AsyncClient, auth_headers
 ):
-    old_refresh = auth_headers["cookies"][REFRESH_COOKIE]
-    first = await _refresh(client, old_refresh)
-    new_access = first.cookies[ACCESS_COOKIE]
+    # Configure zero-second grace window through the public DI seam instead of
+    # mutating raw Redis keys or monkeypatching internal helpers.
+    app.dependency_overrides[get_session_config] = lambda: SessionConfig(
+        rotation_grace_seconds=0,
+        rotation_wait_timeout=0.0,
+        rotation_wait_interval=0.01,
+    )
+    try:
+        old_refresh = auth_headers["cookies"][REFRESH_COOKIE]
+        first = await _refresh(client, old_refresh)
+        assert first.status_code == 200
+        new_access = first.cookies[ACCESS_COOKIE]
 
-    # Grace window over: the cached rotation result has expired.
-    jti = decode_token(old_refresh, TOKEN_TYPE_REFRESH)["jti"]
-    await fake_redis.delete(f"jwt:rotated:{jti}")
+        replay = await _refresh(client, old_refresh)
+        assert replay.status_code == 401
 
-    replay = await _refresh(client, old_refresh)
-    assert replay.status_code == 401
-
-    # Theft response: tokens minted from that sign-in are dead too.
-    client.cookies.clear()
-    me = await client.get("/api/v1/auth/me", cookies={ACCESS_COOKIE: new_access})
-    assert me.status_code == 401
+        # Theft response: tokens minted from that sign-in are dead too.
+        client.cookies.clear()
+        me = await client.get("/api/v1/auth/me", cookies={ACCESS_COOKIE: new_access})
+        assert me.status_code == 401
+    finally:
+        app.dependency_overrides.pop(get_session_config, None)
 
 
 @pytest.mark.integration
@@ -99,18 +107,24 @@ async def test_resume_without_session_goes_to_login(client: AsyncClient):
     assert res.headers["location"] == "/login?next=/jobs"
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "candidate",
-    ["https://evil.com", "//evil.com", "/\\evil.com", "/jobs\r\nSet-Cookie: x=1", "", None, "jobs"],
+    ["https://evil.com", "//evil.com", "/\\evil.com", "/jobs\r\nSet-Cookie: x=1", "", "jobs"],
 )
-def test_safe_next_rejects_off_site_targets(candidate):
-    assert auth_module._safe_next(candidate) == "/jobs"
+async def test_resume_rejects_off_site_next_targets(client: AsyncClient, candidate):
+    client.cookies.clear()
+    res = await client.get("/api/v1/auth/resume", params={"next": candidate})
+    assert res.status_code == 303
+    assert res.headers["location"] == "/login?next=/jobs"
 
 
-@pytest.mark.unit
-def test_safe_next_keeps_relative_paths():
-    assert auth_module._safe_next("/jobs?jobId=abc") == "/jobs?jobId=abc"
+@pytest.mark.integration
+async def test_resume_keeps_safe_relative_next_with_query(client: AsyncClient):
+    client.cookies.clear()
+    res = await client.get("/api/v1/auth/resume", params={"next": "/jobs?jobId=abc"})
+    assert res.status_code == 303
+    assert res.headers["location"] == "/login?next=/jobs%3FjobId%3Dabc"
 
 
 @pytest.mark.integration
@@ -145,15 +159,14 @@ async def test_update_skills_normalizes_and_bounds(client: AsyncClient, auth_hea
 async def test_get_me_uses_redis_profile_cache_without_sql_select(
     client: AsyncClient, auth_headers, test_user, fake_redis, mock_db_session, monkeypatch
 ):
-    from app.core.user_cache import user_profile_key
+    from app.core.user_cache import get_cached_user_profile
 
-    key = user_profile_key(test_user.email)
-    assert await fake_redis.get(key) is None
+    assert await get_cached_user_profile(test_user.email, redis=fake_redis) is None
 
     # First call warms Redis from Postgres.
     first = await client.get("/api/v1/auth/me", cookies=auth_headers["cookies"])
     assert first.status_code == 200
-    assert await fake_redis.get(key) is not None
+    assert await get_cached_user_profile(test_user.email, redis=fake_redis) is not None
 
     # Second call must serve from Redis without executing any SQL statement.
     exec_calls = 0
@@ -175,15 +188,14 @@ async def test_get_me_uses_redis_profile_cache_without_sql_select(
 async def test_login_warms_profile_cache_and_logout_evicts_it(
     client: AsyncClient, test_user, fake_redis
 ):
-    from app.core.user_cache import user_profile_key
+    from app.core.user_cache import get_cached_user_profile
 
-    key = user_profile_key(test_user.email)
     login_res = await client.post(
         "/api/v1/auth/login",
         data={"username": test_user.email, "password": "ValidPass123!"},
     )
     assert login_res.status_code == 200
-    assert await fake_redis.get(key) is not None
+    assert await get_cached_user_profile(test_user.email, redis=fake_redis) is not None
 
     logout_res = await client.post(
         "/api/v1/auth/logout",
@@ -191,7 +203,7 @@ async def test_login_warms_profile_cache_and_logout_evicts_it(
         headers={"X-CSRF-Token": login_res.cookies[CSRF_COOKIE]},
     )
     assert logout_res.status_code == 200
-    assert await fake_redis.get(key) is None
+    assert await get_cached_user_profile(test_user.email, redis=fake_redis) is None
 
     me_after = await client.get(
         "/api/v1/auth/me",
@@ -204,10 +216,8 @@ async def test_login_warms_profile_cache_and_logout_evicts_it(
 async def test_update_skills_from_cached_user_updates_db_and_cache(
     client: AsyncClient, auth_headers, test_user, fake_redis, mock_db_session, monkeypatch
 ):
-    import json
-    from app.core.user_cache import user_profile_key
+    from app.core.user_cache import get_cached_user_profile
 
-    key = user_profile_key(test_user.email)
     # Warm cache first so PUT /me/skills receives a Redis-hydrated transient User.
     warm = await client.get("/api/v1/auth/me", cookies=auth_headers["cookies"])
     assert warm.status_code == 200
@@ -221,8 +231,9 @@ async def test_update_skills_from_cached_user_updates_db_and_cache(
     assert put_res.status_code == 200
     assert put_res.json()["skills"] == ["python", "postgresql"]
 
-    cached = json.loads(await fake_redis.get(key))
-    assert cached["skills"] == ["python", "postgresql"]
+    cached = await get_cached_user_profile(test_user.email, redis=fake_redis)
+    assert cached is not None
+    assert cached.skills == ["python", "postgresql"]
 
     # Subsequent /me reads updated skills from Redis without SQL.
     exec_calls = 0
@@ -244,11 +255,10 @@ async def test_update_skills_from_cached_user_updates_db_and_cache(
 async def test_refresh_evicts_profile_cache_when_user_disabled(
     client: AsyncClient, auth_headers, test_user, fake_redis, mock_db_session
 ):
-    from app.core.user_cache import user_profile_key
+    from app.core.user_cache import get_cached_user_profile
 
-    key = user_profile_key(test_user.email)
     assert (await client.get("/api/v1/auth/me", cookies=auth_headers["cookies"])).status_code == 200
-    assert await fake_redis.get(key) is not None
+    assert await get_cached_user_profile(test_user.email, redis=fake_redis) is not None
 
     test_user.is_active = False
     mock_db_session.add(test_user)
@@ -256,4 +266,4 @@ async def test_refresh_evicts_profile_cache_when_user_disabled(
 
     res = await _refresh(client, auth_headers["cookies"][REFRESH_COOKIE])
     assert res.status_code == 401
-    assert await fake_redis.get(key) is None
+    assert await get_cached_user_profile(test_user.email, redis=fake_redis) is None
