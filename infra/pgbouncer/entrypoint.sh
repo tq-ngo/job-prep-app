@@ -104,4 +104,4 @@ if [ "${1:-}" = "--render-only" ]; then
     exit 0
 fi
 
-exec "${PGBOUNCER_BIN}" "${INI_FILE}" "$@"
+exec "${PGBOUNCER_BIN}" "${INI_FILE}"
