@@ -1,9 +1,11 @@
 import asyncio
+from contextlib import asynccontextmanager
 import logging
+import math
 import re
 import time
 import weakref
-from typing import Literal, Optional, Type, TypeVar
+from typing import Any, AsyncIterator, Literal, Optional, Type, TypeVar
 from pydantic import BaseModel
 from redis.exceptions import WatchError
 from google import genai
@@ -175,6 +177,29 @@ async def acquire_gemini_slots(
     )
 
 
+@asynccontextmanager
+async def gemini_quota_guard(
+    redis: Optional[Any],
+    slots: int = 1,
+    *,
+    priority: Literal["search", "background"] = "search",
+) -> AsyncIterator[None]:
+    """
+    Reserve `slots` Gemini calls before running the block and automatically
+    record a daily-quota cooldown if an upstream daily-quota fault is raised.
+
+    When `redis` is None, acts as a no-op pass-through.
+    """
+    if redis is not None:
+        await acquire_gemini_slots(redis, slots, priority=priority)
+    try:
+        yield
+    except GeminiTransientError as exc:
+        if exc.is_daily_quota and redis is not None:
+            await set_daily_quota_cooldown(redis, exc.retry_after or 900, scope=priority)
+        raise
+
+
 class GeminiTruncatedError(RuntimeError):
     """Raised when the response hit the output-token ceiling."""
 
@@ -242,7 +267,7 @@ def _classify(exc: Exception) -> Exception:
     return exc
 
 
-async def verify_model() -> None:
+async def verify_model(*, client: Optional[Any] = None) -> None:
     """
     Assert at startup that both GEMINI_MODEL and EMBEDDING_MODEL resolve.
 
@@ -256,12 +281,13 @@ async def verify_model() -> None:
         )
         return
 
+    resolved_client = client if client is not None else _get_client()
     for label, model_name in (
         ("GEMINI_MODEL", settings.GEMINI_MODEL),
         ("EMBEDDING_MODEL", settings.EMBEDDING_MODEL),
     ):
         try:
-            await _get_client().aio.models.get(model=model_name)
+            await resolved_client.aio.models.get(model=model_name)
             logger.info("%s %r resolved OK", label, model_name)
         except Exception as exc:
             classified = _classify(exc)
@@ -285,6 +311,10 @@ async def generate_text(
     temperature: float = 0.1,
     max_tokens: int = 1024,
     thinking_budget: Optional[int] = 0,
+    *,
+    client: Optional[Any] = None,
+    redis: Optional[Any] = None,
+    priority: Literal["search", "background"] = "search",
 ) -> str:
     """Call Gemini for text generation using google-genai SDK."""
     config_kwargs = dict(
@@ -296,14 +326,16 @@ async def generate_text(
     if thinking_cfg is not None:
         config_kwargs["thinking_config"] = thinking_cfg
 
-    try:
-        response = await _get_client().aio.models.generate_content(
-            model=settings.GEMINI_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(**config_kwargs),
-        )
-    except Exception as exc:
-        raise _classify(exc) from exc
+    resolved_client = client if client is not None else _get_client()
+    async with gemini_quota_guard(redis, 1, priority=priority):
+        try:
+            response = await resolved_client.aio.models.generate_content(
+                model=settings.GEMINI_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(**config_kwargs),
+            )
+        except Exception as exc:
+            raise _classify(exc) from exc
 
     candidate = (response.candidates or [None])[0]
     finish_reason = getattr(candidate, "finish_reason", None)
@@ -329,6 +361,10 @@ async def generate_structured(
     system_instruction: str = "",
     temperature: float = 0.0,
     max_tokens: int = 2048,
+    *,
+    client: Optional[Any] = None,
+    redis: Optional[Any] = None,
+    priority: Literal["search", "background"] = "search",
 ) -> SchemaT:
     """Call Gemini with a response schema and return the validated model."""
     config_kwargs = dict(
@@ -342,14 +378,16 @@ async def generate_structured(
     if thinking_cfg is not None:
         config_kwargs["thinking_config"] = thinking_cfg
 
-    try:
-        response = await _get_client().aio.models.generate_content(
-            model=settings.GEMINI_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(**config_kwargs),
-        )
-    except Exception as exc:
-        raise _classify(exc) from exc
+    resolved_client = client if client is not None else _get_client()
+    async with gemini_quota_guard(redis, 1, priority=priority):
+        try:
+            response = await resolved_client.aio.models.generate_content(
+                model=settings.GEMINI_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(**config_kwargs),
+            )
+        except Exception as exc:
+            raise _classify(exc) from exc
 
     candidate = (response.candidates or [None])[0]
     finish_reason = getattr(candidate, "finish_reason", None)
@@ -361,3 +399,49 @@ async def generate_structured(
     if not text.strip():
         raise GeminiTruncatedError(f"Gemini returned empty text (finish_reason={finish_reason}).")
     return schema.model_validate_json(text)
+
+
+def _l2_normalize(values: list[float]) -> list[float]:
+    """L2-normalize a truncated Matryoshka embedding for cosine similarity."""
+    norm = math.sqrt(sum(v * v for v in values))
+    if norm <= 0.0:
+        return list(values)
+    return [v / norm for v in values]
+
+
+async def embed_text(
+    text: str,
+    *,
+    task_type: str = "RETRIEVAL_DOCUMENT",
+    dimensions: Optional[int] = None,
+    client: Optional[Any] = None,
+    redis: Optional[Any] = None,
+    priority: Literal["search", "background"] = "search",
+) -> list[float]:
+    """
+    Generate an L2-normalized text embedding using settings.EMBEDDING_MODEL.
+
+    `output_dimensionality` defaults to settings.EMBEDDING_DIMENSIONS (768)
+    so vectors match the PostgreSQL pgvector `Vector(768)` column even on
+    models whose native output is 3072-dim.
+    """
+    dims = dimensions if dimensions is not None else settings.EMBEDDING_DIMENSIONS
+    resolved_client = client if client is not None else _get_client()
+    async with gemini_quota_guard(redis, 1, priority=priority):
+        try:
+            response = await resolved_client.aio.models.embed_content(
+                model=settings.EMBEDDING_MODEL,
+                contents=text[:8000],
+                config=types.EmbedContentConfig(
+                    task_type=task_type,
+                    output_dimensionality=dims,
+                ),
+            )
+        except Exception as exc:
+            raise _classify(exc) from exc
+    values = list(response.embeddings[0].values)
+    if len(values) != dims:
+        raise RuntimeError(
+            f"Expected {dims}-dim embedding from {settings.EMBEDDING_MODEL!r}, got {len(values)}"
+        )
+    return _l2_normalize(values)

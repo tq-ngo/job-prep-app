@@ -1,7 +1,7 @@
 import asyncio
+from contextlib import asynccontextmanager
 import logging
 import os
-import random
 import re
 import time
 import uuid
@@ -10,26 +10,19 @@ from typing import Optional
 
 from pydantic import ValidationError
 from redis.exceptions import RedisError
-from sqlalchemy import String, all_, bindparam, func, or_, text, update
+from sqlalchemy import String, all_, bindparam, update
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlmodel import select
 
 from app.ai.embedder import generate_embedding
-from app.ai.gemini_client import (
-    GeminiConfigError,
-    GeminiThrottled,
-    GeminiTransientError,
-    GeminiTruncatedError,
-    acquire_gemini_slots,
-    set_daily_quota_cooldown,
-)
+from app.ai.gemini_client import acquire_gemini_slots
 from app.ai.skill_extractor import extract_job_attributes
 from app.config import settings
 from app.core.database import create_worker_session_ctx
-from app.core.datetime_utils import as_utc, utc_now
+from app.core.datetime_utils import utc_now
 from app.core.enrichment_claim import JOB_CLAIMS, tasks_per_minute as _tasks_per_minute
 from app.core.events import KIND_ENRICHED, job_event_payload, publish_job_event
-from app.core.locks import acquire_lock, release_lock
+from app.core.locks import distributed_lock
 from app.core.redis import create_worker_cache_redis, create_worker_redis
 from app.models.job import Job
 from app.schemas.job import JobCreate
@@ -39,6 +32,12 @@ from app.scraping.parsers.github import parse_github_jobs
 from app.scraping.parsers.linkedin import LinkedInScraper
 from app.scraping.sponsorship import classify_sponsorship
 from app.tasks.celery_app import celery_app, check_broker_queue_depths
+from app.tasks.enrichment_runner import (
+    EnrichmentContext,
+    EnrichmentResult,
+    claim_and_dispatch_batch,
+    run_ai_enrichment,
+)
 from app.tasks.runtime import HARD_LIMIT_GRACE, run_async
 
 logger = logging.getLogger(__name__)
@@ -96,59 +95,57 @@ async def _scrape_github(self, task_id: str = None):
     cache_redis = create_worker_cache_redis()
     lock_key = "scrape_lock:github"
 
-    lock_token = await acquire_lock(redis, lock_key, SCRAPE_LOCK_TTL_SECONDS)
-    if not lock_token:
-        logger.info("[%s] GitHub scrape already running — skipping (lock held)", task_id)
-        await redis.aclose(close_connection_pool=True)
-        await cache_redis.aclose(close_connection_pool=True)
-        return {"status": "skipped", "reason": "lock_held"}
-
     try:
-        start_time = time.monotonic()
-        total_stats = {
-            "inserted": 0, "updated": 0, "skipped": 0, "linked": 0,
-            "descriptions": 0, "source": "github",
-        }
+        async with distributed_lock(redis, lock_key, SCRAPE_LOCK_TTL_SECONDS) as acquired:
+            if not acquired:
+                logger.info("[%s] GitHub scrape already running — skipping (lock held)", task_id)
+                return {"status": "skipped", "reason": "lock_held"}
 
-        async with create_worker_session_ctx() as session:
-            db_service = DatabaseSyncService(session)
-            batch = []
+            try:
+                start_time = time.monotonic()
+                total_stats = {
+                    "inserted": 0, "updated": 0, "skipped": 0, "linked": 0,
+                    "descriptions": 0, "source": "github",
+                }
 
-            job_gen, successful_urls = await parse_github_jobs()
-            seen_external_ids = []
+                async with create_worker_session_ctx() as session:
+                    db_service = DatabaseSyncService(session)
+                    batch = []
 
-            async def flush(records):
-                result = await db_service.sync_batch(records, enrich_with_descriptions)
-                for key in total_stats:
-                    if key in result:
-                        total_stats[key] += result[key]
+                    job_gen, successful_urls = await parse_github_jobs()
+                    seen_external_ids = []
 
-            for job in job_gen:
-                batch.append(job.model_dump())
-                seen_external_ids.append(job.external_id)
+                    async def flush(records):
+                        result = await db_service.sync_batch(records, enrich_with_descriptions)
+                        for key in total_stats:
+                            if key in result:
+                                total_stats[key] += result[key]
 
-                if len(batch) >= 150:
+                    for job in job_gen:
+                        batch.append(job.model_dump())
+                        seen_external_ids.append(job.external_id)
+
+                        if len(batch) >= 150:
+                            await flush(batch)
+                            batch.clear()
+
                     await flush(batch)
-                    batch.clear()
 
-            await flush(batch)
+                    if successful_urls and seen_external_ids:
+                        total_stats["deactivated"] = await deactivate_unseen_github(
+                            db_service, successful_urls, seen_external_ids
+                        )
+                        if total_stats["deactivated"]:
+                            await invalidate_jobs_count_cache(cache_redis)
+                    await session.commit()
 
-            if successful_urls and seen_external_ids:
-                total_stats["deactivated"] = await deactivate_unseen_github(
-                    db_service, successful_urls, seen_external_ids
-                )
-                if total_stats["deactivated"]:
-                    await invalidate_jobs_count_cache(cache_redis)
-            await session.commit()
-
-        duration = time.monotonic() - start_time
-        logger.info("GitHub complete in %.1fs: %s", duration, total_stats)
-        return total_stats
-    except Exception as exc:
-        logger.error("GitHub scrape failed: %s", exc, exc_info=True)
-        raise self.retry(exc=exc, countdown=60 * (2 ** self.request.retries))
+                duration = time.monotonic() - start_time
+                logger.info("GitHub complete in %.1fs: %s", duration, total_stats)
+                return total_stats
+            except Exception as exc:
+                logger.error("GitHub scrape failed: %s", exc, exc_info=True)
+                raise self.retry(exc=exc, countdown=60 * (2 ** self.request.retries))
     finally:
-        await release_lock(redis, lock_key, lock_token)
         await redis.aclose(close_connection_pool=True)
         await cache_redis.aclose(close_connection_pool=True)
 
@@ -269,93 +266,97 @@ async def _scrape_linkedin(self, search_url: str, task_id: str = None):
     redis = create_worker_redis()
     lock_key = "scrape_lock:linkedin"
 
-    lock_token = await acquire_lock(redis, lock_key, SCRAPE_LOCK_TTL_SECONDS)
-    if not lock_token:
-        logger.info("[%s] LinkedIn scrape already running — skipping (lock held)", effective_task_id)
-        await redis.aclose(close_connection_pool=True)
-        return {"status": "skipped", "reason": "lock_held"}
-
-    cookie_pool = await _select_linkedin_cookies(redis)
-    proxy_pool = settings.linkedin_proxy_pool
-
-    async def progress_tracker(percent: int, message: str):
-        self.update_state(
-            state="PROGRESS",
-            meta={"percent": percent, "message": message},
-            task_id=effective_task_id,
-        )
-
     try:
-        start_time = time.monotonic()
-        scraper = LinkedInScraper(proxy_urls=proxy_pool)
-        raw_jobs = await scraper.fetch_jobs(
-            base_search_url=search_url,
-            li_at_cookie=cookie_pool[0] if cookie_pool else "",
-            max_pages=5,
-            progress_callback=progress_tracker,
-            cookie_pool=cookie_pool,
-        )
+        async with distributed_lock(redis, lock_key, SCRAPE_LOCK_TTL_SECONDS) as acquired:
+            if not acquired:
+                logger.info("[%s] LinkedIn scrape already running — skipping (lock held)", effective_task_id)
+                return {"status": "skipped", "reason": "lock_held"}
 
-        if not raw_jobs:
-            streak = await _record_linkedin_run_outcome(
-                redis, task_id=effective_task_id, found_jobs=False
-            )
-            return {
-                "status": "failed",
-                "reason": "no_jobs_returned",
-                "consecutive_zero_runs": streak,
-            }
+            cookie_pool = await _select_linkedin_cookies(redis)
+            proxy_pool = settings.linkedin_proxy_pool
 
-        await _record_linkedin_run_outcome(redis, task_id=effective_task_id, found_jobs=True)
+            async def progress_tracker(percent: int, message: str):
+                self.update_state(
+                    state="PROGRESS",
+                    meta={"percent": percent, "message": message},
+                    task_id=effective_task_id,
+                )
 
-        total_stats = {
-            "inserted": 0, "updated": 0, "skipped": 0, "linked": 0,
-            "descriptions": 0, "source": "linkedin",
-        }
+            try:
+                start_time = time.monotonic()
+                scraper = LinkedInScraper(proxy_urls=proxy_pool)
+                raw_jobs = await scraper.fetch_jobs(
+                    base_search_url=search_url,
+                    li_at_cookie=cookie_pool[0] if cookie_pool else "",
+                    max_pages=5,
+                    progress_callback=progress_tracker,
+                    cookie_pool=cookie_pool,
+                )
 
-        async with create_worker_session_ctx() as session:
-            db_service = DatabaseSyncService(session)
-            batch = []
+                if not raw_jobs:
+                    streak = await _record_linkedin_run_outcome(
+                        redis, task_id=effective_task_id, found_jobs=False
+                    )
+                    return {
+                        "status": "failed",
+                        "reason": "no_jobs_returned",
+                        "consecutive_zero_runs": streak,
+                    }
 
-            async def flush(records):
-                result = await db_service.sync_batch(records, enrich_with_descriptions)
-                for key in total_stats:
-                    if key in result:
-                        total_stats[key] += result[key]
+                await _record_linkedin_run_outcome(redis, task_id=effective_task_id, found_jobs=True)
 
-            for job_dict in raw_jobs:
-                try:
-                    job = JobCreate(**job_dict)
-                except ValidationError as exc:
-                    logger.debug("Skipping invalid LinkedIn job card: %s", exc)
-                    continue
-                batch.append(job.model_dump())
+                total_stats = {
+                    "inserted": 0, "updated": 0, "skipped": 0, "linked": 0,
+                    "descriptions": 0, "source": "linkedin",
+                }
 
-                if len(batch) >= 100:
+                async with create_worker_session_ctx() as session:
+                    db_service = DatabaseSyncService(session)
+                    batch = []
+
+                    async def flush(records):
+                        result = await db_service.sync_batch(records, enrich_with_descriptions)
+                        for key in total_stats:
+                            if key in result:
+                                total_stats[key] += result[key]
+
+                    for job_dict in raw_jobs:
+                        try:
+                            job = JobCreate(**job_dict)
+                        except ValidationError as exc:
+                            logger.debug("Skipping invalid LinkedIn job card: %s", exc)
+                            continue
+                        batch.append(job.model_dump())
+
+                        if len(batch) >= 100:
+                            await flush(batch)
+                            batch.clear()
+
                     await flush(batch)
-                    batch.clear()
 
-            await flush(batch)
+                duration = time.monotonic() - start_time
+                logger.info("LinkedIn complete in %.1fs: %s", duration, total_stats)
+                return total_stats
 
-        duration = time.monotonic() - start_time
-        logger.info("LinkedIn complete in %.1fs: %s", duration, total_stats)
-        return total_stats
-
-    except Exception as exc:
-        logger.error("LinkedIn scrape failed: %s", exc, exc_info=True)
-        raise self.retry(exc=exc, countdown=120)
-
+            except Exception as exc:
+                logger.error("LinkedIn scrape failed: %s", exc, exc_info=True)
+                raise self.retry(exc=exc, countdown=120)
     finally:
-        await release_lock(redis, lock_key, lock_token)
         await redis.aclose(close_connection_pool=True)
 
 
 # ── AI enrichment ────────────────────────────────────────────────────────
 
-async def _end_claim(job_id: uuid.UUID, claimed_at: Optional[datetime], status: str) -> bool:
-    """Move a still-claimed job to `status` ('raw' to retry later, 'failed')."""
-    async with create_worker_session_ctx() as session:
-        return (await JOB_CLAIMS.release(session, job_id, claimed_at, status=status)) is not None
+@asynccontextmanager
+async def _job_worker_redis_ctx():
+    redis = create_worker_redis()
+    try:
+        yield redis
+    finally:
+        try:
+            await redis.aclose(close_connection_pool=True)
+        except TypeError:
+            await redis.aclose()
 
 
 @celery_app.task(
@@ -378,119 +379,78 @@ async def _enrich_job_with_ai(self, job_id: str, claim: Optional[str] = None, ta
     """
     logger.info("[%s] Enriching job %s", task_id or self.request.id, job_id)
     jid = uuid.UUID(job_id)
-    claimed_at = JOB_CLAIMS.parse_claim(claim)
-    redis = create_worker_redis()
 
-    try:
-        # 1. Short read session: load snapshot and close DB connection before Gemini I/O.
-        async with create_worker_session_ctx() as session:
-            job = await session.get(Job, jid)
-            if not job:
-                logger.error("Job %s not found", job_id)
-                return "missing"
-            if not JOB_CLAIMS.holds(job, claimed_at):
-                logger.info("Job %s is no longer claimed by this task — skipping", job_id)
-                return "skipped"
-            job_title = job.title
-            job_company = job.company
-            job_description = job.description
-            existing_skills = job.skills
-            has_salary = job.salary_min is not None or job.salary_max is not None
-            has_seniority = bool(job.seniority_level)
-            has_employment = bool(job.employment_type)
+    def _snapshot(job: Job) -> dict:
+        return {
+            "title": job.title,
+            "company": job.company,
+            "description": job.description,
+            "existing_skills": job.skills,
+            "has_salary": job.salary_min is not None or job.salary_max is not None,
+            "has_seniority": bool(job.seniority_level),
+            "has_employment": bool(job.employment_type),
+        }
 
-        values: dict = {"scrape_status": "enriched", "enriched_at": utc_now(), "queued_at": None}
-        skills: list = list(existing_skills or [])
+    async def _work(snap: dict, ctx: EnrichmentContext[Job]) -> EnrichmentResult:
+        values: dict = {}
+        skills: list = list(snap["existing_skills"] or [])
 
-        # 2. External Gemini I/O with NO open Postgres transaction.
-        if job_description:
-            needs_attrs = not existing_skills
+        if snap["description"]:
+            needs_attrs = not snap["existing_skills"]
             calls_needed = CALLS_PER_ENRICHMENT if needs_attrs else 1
-            await acquire_gemini_slots(redis, calls_needed, priority="background")
+            await ctx.acquire_slots(calls_needed, priority="background")
 
             if needs_attrs:
-                attrs = await extract_job_attributes(job_title, job_description)
+                attrs = await extract_job_attributes(snap["title"], snap["description"])
                 skills = attrs.skills
                 attr_updates: dict = {"skills": skills}
-                if not has_salary and attrs.salary_period:
+                if not snap["has_salary"] and attrs.salary_period:
                     attr_updates.update(
                         salary_min=attrs.salary_min,
                         salary_max=attrs.salary_max,
                         salary_period=attrs.salary_period,
                     )
-                if not has_seniority and attrs.seniority_level:
+                if not snap["has_seniority"] and attrs.seniority_level:
                     attr_updates["seniority_level"] = attrs.seniority_level
-                if not has_employment and attrs.employment_type:
+                if not snap["has_employment"] and attrs.employment_type:
                     attr_updates["employment_type"] = attrs.employment_type
                 values.update(attr_updates)
 
                 # Checkpoint extracted attributes before embedding so a failure on
                 # step 2 never discards step 1's Gemini call.
-                async with create_worker_session_ctx() as session:
-                    await JOB_CLAIMS.checkpoint(session, jid, claimed_at, attr_updates)
+                await ctx.checkpoint(attr_updates)
 
             # Lead with title, company, and skills so truncation keeps high-signal metadata.
             skills_prefix = f"Skills: {', '.join(skills)}. " if skills else ""
-            embed_input = f"{job_title} at {job_company}. {skills_prefix}{job_description}"
-            embedding = await generate_embedding(embed_input, task_type="RETRIEVAL_DOCUMENT")
-            values["embedding"] = embedding
+            embed_input = f"{snap['title']} at {snap['company']}. {skills_prefix}{snap['description']}"
+            values["embedding"] = await generate_embedding(
+                embed_input, task_type="RETRIEVAL_DOCUMENT"
+            )
 
-        # 3. Short conditional write session returning the refreshed Job row.
-        async with create_worker_session_ctx() as session:
-            updated_job = await JOB_CLAIMS.complete(session, jid, claimed_at, values)
+        return EnrichmentResult(values=values, final_status="enriched", meta=skills)
 
-        if updated_job is None:
-            logger.info("Job %s was re-claimed while enriching — result discarded", job_id)
-            return "superseded"
-
+    async def _on_completed(updated_job: Job, result: EnrichmentResult, redis) -> None:
+        skills = result.meta or []
         logger.info("Job %s enriched: %d skills", job_id, len(skills))
         if updated_job.is_active and updated_job.canonical_id is None:
             await _publish_job_event(redis, updated_job, skills)
-        return "enriched"
 
-    except asyncio.CancelledError:
-        # Release claim on task timeout so the row is not stranded for 60m.
-        try:
-            await _end_claim(jid, claimed_at, "raw")
-        except Exception:
-            pass
-        raise
-
-    except GeminiThrottled as exc:
-        await _end_claim(jid, claimed_at, "raw")
-        logger.info("Job %s deferred: %s", job_id, exc)
-        return "throttled"
-
-    except GeminiConfigError:
-        await _end_claim(jid, claimed_at, "raw")
-        raise
-
-    except GeminiTruncatedError:
-        await _end_claim(jid, claimed_at, "failed")
-        raise
-
-    except GeminiTransientError as exc:
-        if exc.is_daily_quota:
-            await set_daily_quota_cooldown(redis, exc.retry_after or 900, scope="background")
-            await _end_claim(jid, claimed_at, "raw")
-            logger.warning("Daily Gemini quota exhausted; cooling down and deferring job %s", job_id)
-            return "throttled"
-        if self.request.retries >= self.max_retries:
-            await _end_claim(jid, claimed_at, "raw")
-            raise
-        countdown = (exc.retry_after or 30) + random.randint(2, 10)
-        raise self.retry(exc=exc, countdown=countdown)
-
-    except Exception as exc:
-        logger.error("AI enrichment failed for job %s: %s", job_id, exc)
-        if self.request.retries >= self.max_retries:
-            await _end_claim(jid, claimed_at, "failed")
-            logger.warning("Job %s marked as failed after max retries", job_id)
-            raise
-        raise self.retry(exc=exc, countdown=30)
-
-    finally:
-        await redis.aclose(close_connection_pool=True)
+    return await run_ai_enrichment(
+        store=JOB_CLAIMS,
+        row_id=jid,
+        claim=claim,
+        task=self,
+        session_factory=create_worker_session_ctx,
+        redis_factory=_job_worker_redis_ctx,
+        snapshot_fn=_snapshot,
+        work_fn=_work,
+        missing_result="missing",
+        auto_claim_raw=False,
+        config_error_release_status="raw",
+        acquire_slots_fn=acquire_gemini_slots,
+        on_completed=_on_completed,
+        item_label="Job",
+    )
 
 
 @celery_app.task(
@@ -512,33 +472,25 @@ async def _process_raw_jobs_batch(self, batch_size: int = 10, task_id: str = Non
 
     capacity = max(1, round(_tasks_per_minute(settings.GEMINI_RATE_LIMIT) * QUEUE_DEPTH_MINUTES))
 
+    async def _dispatch(job_id: uuid.UUID, claim_iso: str) -> None:
+        await asyncio.to_thread(enrich_job_with_ai.delay, str(job_id), claim_iso)
+
     try:
-        async with create_worker_session_ctx() as session:
-            queued, claimed = await JOB_CLAIMS.claim_batch(
-                session,
-                limit=batch_size,
-                capacity=capacity,
-                extra_raw_filters=(Job.is_active == True, Job.canonical_id.is_(None)),  # noqa: E712
-                order_by=Job.first_seen_at.desc(),
-            )
-        if capacity - queued <= 0:
-            return f"Queue full ({queued} queued)"
-        if not claimed:
+        batch = await claim_and_dispatch_batch(
+            store=JOB_CLAIMS,
+            session_factory=create_worker_session_ctx,
+            dispatch_fn=_dispatch,
+            limit=batch_size,
+            capacity=capacity,
+            extra_raw_filters=(Job.is_active == True, Job.canonical_id.is_(None)),  # noqa: E712
+            order_by=Job.first_seen_at.desc(),
+            item_label="job",
+        )
+        if batch.queue_full:
+            return f"Queue full ({batch.queued_before} queued)"
+        if not batch.claimed:
             return "No raw jobs found"
-
-        enqueued = 0
-        for job_id, queued_at in claimed:
-            try:
-                await asyncio.to_thread(
-                    enrich_job_with_ai.delay, str(job_id), as_utc(queued_at).isoformat()
-                )
-                enqueued += 1
-            except Exception as exc:
-                logger.warning("Failed to enqueue job %s for enrichment: %s", job_id, exc)
-                await _end_claim(job_id, queued_at, "raw")
-
-        return f"Enqueued {enqueued} jobs for enrichment"
-
+        return f"Enqueued {batch.enqueued} jobs for enrichment"
     except Exception as exc:
         logger.error("Batch failed: %s", exc, exc_info=True)
         raise
@@ -606,64 +558,62 @@ def backfill_descriptions(self, batch_size: int = 50):
 async def _backfill_descriptions(self, batch_size: int = 50):
     redis = create_worker_redis()
     lock_key = "scrape_lock:backfill_descriptions"
-    lock_token = await acquire_lock(redis, lock_key, BACKFILL_LOCK_TTL_SECONDS)
-    if not lock_token:
-        logger.info("Backfill already running — skipping (lock held)")
-        await redis.aclose(close_connection_pool=True)
-        return "skipped (lock held)"
-
     try:
-        async with create_worker_session_ctx() as session:
-            rows = (await session.execute(
-                select(Job.id, Job.external_id, Job.source, Job.apply_url, Job.title)
-                .where(Job.description.is_(None))
-                .where(Job.description_fetched_at.is_(None))
-                .where(Job.is_active == True)  # noqa: E712
-                .order_by(Job.scraped_at.desc())
-                .limit(batch_size)
-            )).all()
-            await session.commit()
+        async with distributed_lock(redis, lock_key, BACKFILL_LOCK_TTL_SECONDS) as acquired:
+            if not acquired:
+                logger.info("Backfill already running — skipping (lock held)")
+                return "skipped (lock held)"
 
-        if not rows:
-            return "Nothing to backfill"
+            async with create_worker_session_ctx() as session:
+                rows = (await session.execute(
+                    select(Job.id, Job.external_id, Job.source, Job.apply_url, Job.title)
+                    .where(Job.description.is_(None))
+                    .where(Job.description_fetched_at.is_(None))
+                    .where(Job.is_active == True)  # noqa: E712
+                    .order_by(Job.scraped_at.desc())
+                    .limit(batch_size)
+                )).all()
+                await session.commit()
 
-        records = [
-            {
-                "external_id": r.external_id,
-                "source": r.source,
-                "apply_url": r.apply_url,
-                "description": None,
-            }
-            for r in rows
-        ]
-        filled = await enrich_with_descriptions(records)
+            if not rows:
+                return "Nothing to backfill"
 
-        now = utc_now()
-        requeued = 0
-        async with create_worker_session_ctx() as session:
-            for row, record in zip(rows, records):
-                values: dict = {"description_fetched_at": now}
-                if record.get("description"):
-                    spons = classify_sponsorship(row.title or "", record["description"])
-                    values.update(
-                        description=record["description"],
-                        description_source=record.get("description_source"),
-                        sponsorship_status=spons["status"],
-                        sponsorship_label=spons["label"],
-                        scrape_status="raw",
-                        queued_at=None,
+            records = [
+                {
+                    "external_id": r.external_id,
+                    "source": r.source,
+                    "apply_url": r.apply_url,
+                    "description": None,
+                }
+                for r in rows
+            ]
+            filled = await enrich_with_descriptions(records)
+
+            now = utc_now()
+            requeued = 0
+            async with create_worker_session_ctx() as session:
+                for row, record in zip(rows, records):
+                    values: dict = {"description_fetched_at": now}
+                    if record.get("description"):
+                        spons = classify_sponsorship(row.title or "", record["description"])
+                        values.update(
+                            description=record["description"],
+                            description_source=record.get("description_source"),
+                            sponsorship_status=spons["status"],
+                            sponsorship_label=spons["label"],
+                            scrape_status="raw",
+                            queued_at=None,
+                        )
+                    result = await session.execute(
+                        update(Job)
+                        .where(Job.id == row.id, Job.description.is_(None))
+                        .values(**values)
                     )
-                result = await session.execute(
-                    update(Job)
-                    .where(Job.id == row.id, Job.description.is_(None))
-                    .values(**values)
-                )
-                if record.get("description") and result.rowcount:
-                    requeued += 1
-            await session.commit()
+                    if record.get("description") and result.rowcount:
+                        requeued += 1
+                await session.commit()
 
-        logger.info("Backfill: %d/%d rows gained a description", filled, len(rows))
-        return f"Backfilled {filled}/{len(rows)}, requeued {requeued} for enrichment"
+            logger.info("Backfill: %d/%d rows gained a description", filled, len(rows))
+            return f"Backfilled {filled}/{len(rows)}, requeued {requeued} for enrichment"
     finally:
-        await release_lock(redis, lock_key, lock_token)
         await redis.aclose(close_connection_pool=True)

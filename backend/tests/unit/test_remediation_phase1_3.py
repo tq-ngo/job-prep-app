@@ -59,8 +59,7 @@ async def test_generate_embedding_sets_output_dimensionality_and_normalizes(monk
     fake_client.aio.models.embed_content = AsyncMock(
         return_value=SimpleNamespace(embeddings=[SimpleNamespace(values=[3.0, 4.0, 0.0, 0.0])])
     )
-    with patch("app.ai.embedder._get_client", return_value=fake_client):
-        vec = await generate_embedding("hello world", task_type="RETRIEVAL_QUERY")
+    vec = await generate_embedding("hello world", task_type="RETRIEVAL_QUERY", client=fake_client)
 
     call_kwargs = fake_client.aio.models.embed_content.call_args.kwargs
     assert call_kwargs["config"].output_dimensionality == 4
@@ -87,13 +86,11 @@ async def test_verify_model_checks_both_models_and_tolerates_transient(monkeypat
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-key")
     fake_client = MagicMock()
     fake_client.aio.models.get = AsyncMock(side_effect=[None, RuntimeError("404 not found")])
-    with patch("app.ai.gemini_client._get_client", return_value=fake_client):
-        with pytest.raises(GeminiConfigError, match="EMBEDDING_MODEL"):
-            await verify_model()
+    with pytest.raises(GeminiConfigError, match="EMBEDDING_MODEL"):
+        await verify_model(client=fake_client)
 
     fake_client.aio.models.get = AsyncMock(side_effect=RuntimeError("503 Service Unavailable"))
-    with patch("app.ai.gemini_client._get_client", return_value=fake_client):
-        await verify_model()  # transient error warns without crashing boot
+    await verify_model(client=fake_client)  # transient error warns without crashing boot
 
 
 @pytest.mark.integration
