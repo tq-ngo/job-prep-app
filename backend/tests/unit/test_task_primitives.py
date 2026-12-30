@@ -6,7 +6,7 @@ import pytest
 
 from app.ai.gemini_client import GeminiConfigError, GeminiThrottled, acquire_gemini_slots
 from app.config import settings
-from app.core.locks import acquire_lock, release_lock
+from app.core.locks import acquire_lock, distributed_lock, release_lock
 from app.tasks.job_tasks import _tasks_per_minute
 from app.tasks.runtime import run_async
 
@@ -33,6 +33,25 @@ async def test_expired_owner_cannot_release_successors_lock(fake_redis):
     assert not await release_lock(fake_redis, "scrape_lock:x", stale)
     assert await fake_redis.get("scrape_lock:x") == current
     assert not await release_lock(fake_redis, "scrape_lock:x", None)
+
+
+@pytest.mark.unit
+async def test_distributed_lock_acquires_blocks_peers_and_releases_on_exit_and_error(fake_redis):
+    async with distributed_lock(fake_redis, "scrape_lock:ctx", 60) as acquired:
+        assert acquired is True
+        async with distributed_lock(fake_redis, "scrape_lock:ctx", 60) as contender:
+            assert contender is False
+        # Contender exiting must not release the outer holder's lock.
+        assert await fake_redis.get("scrape_lock:ctx") is not None
+
+    assert await fake_redis.get("scrape_lock:ctx") is None
+
+    with pytest.raises(RuntimeError, match="boom"):
+        async with distributed_lock(fake_redis, "scrape_lock:ctx", 60) as acquired:
+            assert acquired is True
+            raise RuntimeError("boom")
+
+    assert await fake_redis.get("scrape_lock:ctx") is None
 
 
 # ── Shared Gemini budget ────────────────────────────────────────────────

@@ -283,8 +283,6 @@ async def test_linkedin_zero_job_streak_alerts_and_resets(
 
     fake_redis.aclose = AsyncMock()
     monkeypatch.setattr(job_tasks, "create_worker_redis", lambda: fake_redis)
-    monkeypatch.setattr(job_tasks, "acquire_lock", AsyncMock(return_value="tok"))
-    monkeypatch.setattr(job_tasks, "release_lock", AsyncMock())
 
     @asynccontextmanager
     async def _worker_session():

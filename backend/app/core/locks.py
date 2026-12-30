@@ -7,8 +7,9 @@ by the NEXT run, letting a third run start alongside it. Each acquisition now
 stores a random token, and release deletes the key only if it still holds
 that token.
 """
+from contextlib import asynccontextmanager
 import secrets
-from typing import Optional
+from typing import AsyncIterator, Optional
 
 from redis.exceptions import WatchError
 
@@ -46,3 +47,25 @@ async def release_lock(redis, key: str, token: Optional[str]) -> bool:
             return True
         except WatchError:
             return False
+
+
+@asynccontextmanager
+async def distributed_lock(
+    redis,
+    key: str,
+    ttl_seconds: int,
+) -> AsyncIterator[bool]:
+    """
+    Acquire an owner-checked Redis lock for the duration of the block.
+
+    Yields True if acquired, or False if another holder owns it. Releases the
+    lock on exit (including exceptions/cancellation) only when acquired here.
+    """
+    token = await acquire_lock(redis, key, ttl_seconds)
+    if not token:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        await release_lock(redis, key, token)
