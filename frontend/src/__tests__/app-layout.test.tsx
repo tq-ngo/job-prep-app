@@ -48,6 +48,20 @@ describe("(app) layout", () => {
     expect(redirect).toHaveBeenCalledWith("/api/v1/auth/resume?next=%2Fnews");
   });
 
+  it("redirects to /login when auth_resume_attempt is already set, even with csrf_token", async () => {
+    cookieMap = { access_token: "expired", csrf_token: "hint", auth_resume_attempt: "1" };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 401 })));
+    await expect(ProtectedLayout({ children: <p>secret</p> })).rejects.toThrow("NEXT_REDIRECT");
+    expect(redirect).toHaveBeenCalledWith("/login?next=%2Fnews&reason=session_invalid");
+  });
+
+  it("redirects to /login when csrf_token is absent and auth_resume_attempt is set", async () => {
+    cookieMap = { access_token: "expired", auth_resume_attempt: "1" };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 401 })));
+    await expect(ProtectedLayout({ children: <p>secret</p> })).rejects.toThrow("NEXT_REDIRECT");
+    expect(redirect).toHaveBeenCalledWith("/login?next=%2Fnews&reason=session_invalid");
+  });
+
   it("sanitizes unsafe x-app-pathname headers before redirecting", async () => {
     mockPathname = "//evil.com";
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 401 })));
