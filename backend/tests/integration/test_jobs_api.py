@@ -300,3 +300,55 @@ async def test_job_feed_sponsorship_filtering_and_domain(
     assert avail_data["items"][0]["sponsorship_status"] == "sponsorship_available"
     assert avail_data["items"][0]["sponsorship_label"] == "Sponsorship Available"
 
+
+
+@pytest.mark.integration
+async def test_job_feed_invalid_sponsorship_returns_422(
+    client: AsyncClient,
+    auth_headers: dict,
+):
+    res = await client.get(
+        "/api/v1/jobs/",
+        params={"sponsorship": "bogus_filter"},
+        cookies=auth_headers["cookies"],
+    )
+    assert res.status_code == 422
+    assert "Invalid sponsorship filter" in res.json()["detail"]
+
+
+@pytest.mark.integration
+async def test_skills_autocomplete_and_public_stats_endpoints(
+    client: AsyncClient,
+    mock_db_session: AsyncSession,
+    auth_headers: dict,
+):
+    job = Job(
+        id=uuid.uuid4(),
+        external_id="stats-skills-1",
+        source="github",
+        title="ML Intern",
+        company="OpenAI",
+        apply_url="https://openai.com/careers/1",
+        skills=["PyTorch", "Python", "NumPy"],
+        is_active=True,
+        canonical_id=None,
+    )
+    mock_db_session.add(job)
+    await mock_db_session.commit()
+
+    skills_res = await client.get(
+        "/api/v1/jobs/skills",
+        params={"q": "py"},
+        cookies=auth_headers["cookies"],
+    )
+    assert skills_res.status_code == 200
+    assert skills_res.json() == ["Python", "PyTorch", "NumPy"]
+
+    stats_res = await client.get("/api/v1/stats/")
+    assert stats_res.status_code == 200
+    assert stats_res.json()["active_jobs"] == 1
+    assert stats_res.json()["companies"] == 1
+    etag = stats_res.headers["etag"]
+
+    not_mod = await client.get("/api/v1/stats/", headers={"If-None-Match": etag})
+    assert not_mod.status_code == 304

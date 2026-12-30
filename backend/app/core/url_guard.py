@@ -20,7 +20,7 @@ from __future__ import annotations
 import ipaddress
 import socket
 from dataclasses import dataclass
-from typing import Iterable, List, Optional
+from typing import Callable, Iterable, List, Optional
 from urllib.parse import urlparse
 
 ALLOWED_SCHEMES = {"http", "https"}
@@ -101,7 +101,12 @@ class CrawlTarget:
         return [f"{self.host}:{self.port}:{addrs}"]
 
 
-def resolve_crawl_target(raw_url: str, allowed_hosts: Optional[set] = None) -> CrawlTarget:
+def resolve_crawl_target(
+    raw_url: str,
+    allowed_hosts: Optional[set] = None,
+    *,
+    resolver: Optional[Callable[[str], Iterable[ipaddress._BaseAddress]]] = None,
+) -> CrawlTarget:
     """
     Validate `raw_url` (see validate_crawl_url) and return it with the
     addresses that passed, so the caller can connect to exactly those.
@@ -130,7 +135,8 @@ def resolve_crawl_target(raw_url: str, allowed_hosts: Optional[set] = None) -> C
             raise UnsafeUrlError(f"Host {hostname!r} is not on the allowlist")
 
     # A literal IP, or whatever the hostname resolves to right now.
-    ips = sorted(_resolve(hostname), key=str)
+    resolve_fn = resolver or _resolve
+    ips = sorted(resolve_fn(hostname), key=str)
     for ip in ips:
         if not _is_public_ip(ip):
             raise UnsafeUrlError(

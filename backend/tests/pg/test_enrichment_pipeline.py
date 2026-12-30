@@ -74,13 +74,19 @@ def _task(retries: int = 0):
 @pytest.fixture
 def gemini(fake_redis):
     """Stub Gemini and point the task's Redis at the shared fake."""
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _worker_redis():
+        yield fake_redis
+
     extract = AsyncMock(return_value=JobAttributes(skills=["python", "react"]))
     embed = AsyncMock(return_value=[0.1] * 768)
     slots = AsyncMock()
     with patch.object(job_tasks, "extract_job_attributes", extract), patch.object(
         job_tasks, "generate_embedding", embed
     ), patch.object(job_tasks, "acquire_gemini_slots", slots), patch.object(
-        job_tasks, "create_worker_redis", return_value=fake_redis
+        job_tasks, "worker_redis_ctx", _worker_redis
     ):
         yield MagicMock(extract=extract, embed=embed, slots=slots)
 
@@ -255,7 +261,7 @@ async def test_github_deactivation_binds_ids_as_one_array(worker_db):
     # Far past asyncpg's 32,767 bind-parameter ceiling.
     seen = [kept.external_id] + [f"other-{i}" for i in range(40_000)]
     async with AsyncSession(worker_db) as s:
-        count = await job_tasks.deactivate_unseen_github(DatabaseSyncService(s), [readme], seen)
+        count = await DatabaseSyncService(s).deactivate_unseen_github([readme], seen)
         await s.commit()
 
     assert count == 1

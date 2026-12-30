@@ -1,9 +1,7 @@
-import asyncio
 import hashlib
 import logging
 import secrets
-from datetime import datetime, timezone
-from typing import Optional, Tuple
+from typing import Any, Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
@@ -20,43 +18,38 @@ from app.core.auth_cookies import (
     ACCESS_COOKIE,
     CSRF_COOKIE,
     CSRF_HEADER,
+    OAUTH_BINDING_COOKIE,
     REFRESH_COOKIE,
-    await_rotation_result,
-    claim_rotation,
     clear_auth_cookies,
-    delete_rotation_result,
-    deny_token,
-    is_payload_revoked,
-    revoke_family,
+    clear_oauth_binding_cookie,
     set_auth_cookies,
-    store_rotation_result,
+    set_oauth_binding_cookie,
 )
 from app.core.database import get_session
-from app.core.datetime_utils import utc_now
 from app.core.google_oauth import (
-    BINDING_COOKIE,
-    BINDING_COOKIE_PATH,
+    GoogleOAuthAdapter,
     OAuthError,
     build_authorization_url,
     consume_state,
-    exchange_code,
-    verify_id_token,
+    get_google_oauth_adapter,
 )
 from app.core.rate_limit import limiter
-from app.core.redis import get_redis_pool
+from app.core.redis import get_cache_redis, get_state_redis
 from app.core.security import (
-    TOKEN_TYPE_ACCESS,
-    TOKEN_TYPE_REFRESH,
-    TokenError,
-    create_access_token,
-    create_refresh_token,
-    decode_token,
     get_password_hash,
     get_password_hash_async,
-    new_token_family,
     verify_password_async,
 )
-from app.core.session_auth import SessionAuthError, verify_access_session
+from app.core.session_auth import (
+    SessionAuthError,
+    SessionConfig,
+    SessionRefreshError,
+    get_session_config,
+    issue_session,
+    revoke_session,
+    rotate_session,
+    verify_access_session,
+)
 from app.core.user_cache import invalidate_user_profile, set_cached_user_profile
 from app.models.users import User
 from app.schemas.user import UserCreate, UserRead, UserUpdate, normalize_email
@@ -86,10 +79,17 @@ async def get_current_user(
     token: Optional[str] = Depends(oauth2_scheme),
     access_token: Optional[str] = Cookie(default=None, alias=ACCESS_COOKIE),
     session: AsyncSession = Depends(get_session),
+    state_redis: Any = Depends(get_state_redis),
+    cache_redis: Any = Depends(get_cache_redis),
 ) -> User:
     """Resolve the caller from an HttpOnly cookie, falling back to a bearer header."""
     try:
-        verified = await verify_access_session(access_token or token, session=session)
+        verified = await verify_access_session(
+            access_token or token,
+            session=session,
+            redis=state_redis,
+            cache_redis=cache_redis,
+        )
     except SessionAuthError:
         raise _CREDENTIALS_EXC
     return verified.user
@@ -135,9 +135,8 @@ def _email_fail_key(email: str) -> str:
     return f"{_LOGIN_FAIL_PREFIX}{digest}"
 
 
-async def _check_email_lockout(email: str) -> None:
+async def _check_email_lockout(email: str, redis: Any) -> None:
     try:
-        redis = await get_redis_pool()
         count = int(await redis.get(_email_fail_key(email)) or 0)
         if count >= _LOGIN_FAIL_LIMIT:
             ttl = await redis.ttl(_email_fail_key(email))
@@ -153,9 +152,8 @@ async def _check_email_lockout(email: str) -> None:
         logger.warning("Email lockout check failed; continuing: %s", exc)
 
 
-async def _record_email_failure(email: str) -> None:
+async def _record_email_failure(email: str, redis: Any) -> None:
     try:
-        redis = await get_redis_pool()
         key = _email_fail_key(email)
         async with redis.pipeline(transaction=True) as pipe:
             pipe.incr(key)
@@ -165,9 +163,8 @@ async def _record_email_failure(email: str) -> None:
         logger.warning("Failed to record login failure counter: %s", exc)
 
 
-async def _clear_email_failures(email: str) -> None:
+async def _clear_email_failures(email: str, redis: Any) -> None:
     try:
-        redis = await get_redis_pool()
         await redis.delete(_email_fail_key(email))
     except RedisError:
         pass
@@ -195,31 +192,6 @@ def _safe_next(next_path: Optional[str], default: str = "/jobs") -> str:
     ):
         return next_path
     return default
-
-
-def _mint(email: str, family: str, token_version: int = 1) -> Tuple[str, str, str]:
-    """Mint an (access, refresh, csrf) triple within one token family."""
-    access, _, _ = create_access_token(email, family, token_version=token_version)
-    refresh, _, _ = create_refresh_token(email, family, token_version=token_version)
-    return access, refresh, secrets.token_urlsafe(32)
-
-
-async def _issue_session(response: Response, user: User, session: AsyncSession) -> dict:
-    """Start a new token family for a fresh sign-in, set cookies, stamp last_login_at."""
-    access, refresh, csrf = _mint(
-        user.email,
-        new_token_family(),
-        token_version=int(getattr(user, "token_version", 1) or 1),
-    )
-    set_auth_cookies(response, access, refresh, csrf)
-    response.headers["Cache-Control"] = "private, no-store"
-
-    user.last_login_at = utc_now()
-    session.add(user)
-    await session.commit()
-    await set_cached_user_profile(user)
-
-    return {"status": "ok", "csrf_token": csrf}
 
 
 # ── Local email/password ────────────────────────────────────────────────
@@ -259,10 +231,12 @@ async def login(
     response: Response,
     form_data: OAuth2PasswordRequestForm = Depends(),
     session: AsyncSession = Depends(get_session),
+    state_redis: Any = Depends(get_state_redis),
+    cache_redis: Any = Depends(get_cache_redis),
 ):
     _check_same_origin(request)
     response.headers["Cache-Control"] = "private, no-store"
-    await _check_email_lockout(form_data.username)
+    await _check_email_lockout(form_data.username, state_redis)
 
     user = await _find_user_by_email(session, form_data.username)
 
@@ -270,15 +244,22 @@ async def login(
     pwd_ok = await verify_password_async(form_data.password, hashed)
 
     if not user or not user.hashed_password or not pwd_ok or not user.is_active:
-        await _record_email_failure(form_data.username)
+        await _record_email_failure(form_data.username, state_redis)
         logger.warning("Failed login attempt")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    await _clear_email_failures(form_data.username)
-    return await _issue_session(response, user, session)
+    await _clear_email_failures(form_data.username, state_redis)
+    tokens = await issue_session(
+        user,
+        session=session,
+        redis=state_redis,
+        cache_redis=cache_redis,
+    )
+    set_auth_cookies(response, tokens.access_token, tokens.refresh_token, tokens.csrf_token)
+    return {"status": "ok", "csrf_token": tokens.csrf_token}
 
 
 # ── Google OAuth 2.0 ────────────────────────────────────────────────────
@@ -294,21 +275,17 @@ def _require_google_configured() -> None:
 
 @router.get("/google/login")
 @limiter.limit("20/minute")
-async def google_login(request: Request, next: str = "/jobs"):
+async def google_login(
+    request: Request,
+    next: str = "/jobs",
+    state_redis: Any = Depends(get_state_redis),
+):
     """Start the Google consent flow."""
     _require_google_configured()
-    url, binding = await build_authorization_url(_safe_next(next))
+    url, binding = await build_authorization_url(_safe_next(next), redis=state_redis)
     redirect = RedirectResponse(url, status_code=307)
     redirect.headers["Cache-Control"] = "private, no-store"
-    redirect.set_cookie(
-        BINDING_COOKIE,
-        binding,
-        max_age=600,
-        path=BINDING_COOKIE_PATH,
-        httponly=True,
-        secure=settings.COOKIE_SECURE,
-        samesite="lax",
-    )
+    set_oauth_binding_cookie(redirect, binding)
     return redirect
 
 
@@ -316,7 +293,7 @@ def _oauth_redirect(url: str, status_code: int = 307) -> RedirectResponse:
     """A callback redirect that also clears the single-use binding cookie."""
     redirect = RedirectResponse(url, status_code=status_code)
     redirect.headers["Cache-Control"] = "private, no-store"
-    redirect.delete_cookie(BINDING_COOKIE, path=BINDING_COOKIE_PATH)
+    clear_oauth_binding_cookie(redirect)
     return redirect
 
 
@@ -336,8 +313,11 @@ async def google_callback(
     code: Optional[str] = None,
     state: Optional[str] = None,
     error: Optional[str] = None,
-    oauth_binding: Optional[str] = Cookie(default=None, alias=BINDING_COOKIE),
+    oauth_binding: Optional[str] = Cookie(default=None, alias=OAUTH_BINDING_COOKIE),
     session: AsyncSession = Depends(get_session),
+    state_redis: Any = Depends(get_state_redis),
+    cache_redis: Any = Depends(get_cache_redis),
+    oauth_adapter: GoogleOAuthAdapter = Depends(get_google_oauth_adapter),
 ):
     """Handle Google's redirect: verify state, exchange code, verify id_token, upsert user."""
     _require_google_configured()
@@ -347,16 +327,14 @@ async def google_callback(
 
     stored: dict = {}
     try:
-        stored = await consume_state(state or "", oauth_binding)
+        stored = await consume_state(state or "", oauth_binding, redis=state_redis)
         if not code:
             raise OAuthError("Missing authorization code")
-        tokens = await exchange_code(code, stored["code_verifier"])
+        tokens = await oauth_adapter.exchange_code(code, stored["code_verifier"])
         raw_id_token = tokens.get("id_token")
         if not raw_id_token:
             raise OAuthError("Token response contained no id_token")
-        claims = await asyncio.to_thread(
-            verify_id_token, raw_id_token, stored.get("nonce")
-        )
+        claims = await oauth_adapter.verify_id_token(raw_id_token, stored.get("nonce"))
     except OAuthError as exc:
         logger.warning("Google OAuth failed: %s", exc)
         return _oauth_redirect(_oauth_error_url("oauth_failed", stored.get("next")))
@@ -395,61 +373,22 @@ async def google_callback(
     redirect = _oauth_redirect(
         f"{settings.FRONTEND_URL}{next_target}", status_code=303
     )
-    await _issue_session(redirect, user, session)
+    session_tokens = await issue_session(
+        user,
+        session=session,
+        redis=state_redis,
+        cache_redis=cache_redis,
+    )
+    set_auth_cookies(
+        redirect,
+        session_tokens.access_token,
+        session_tokens.refresh_token,
+        session_tokens.csrf_token,
+    )
     return redirect
 
 
 # ── Session lifecycle ───────────────────────────────────────────────────
-
-class _RefreshFailed(Exception):
-    """The refresh cookie can't be exchanged; the caller must sign in again."""
-
-
-# Narrow multi-tab refresh race grace window (bounded reads in auth_cookies.py).
-_ROTATION_GRACE_SECONDS = 5
-
-
-async def _rotate_refresh(
-    raw_refresh: Optional[str], session: AsyncSession
-) -> Tuple[str, str, str]:
-    """Exchange a refresh token for a new (access, refresh, csrf) triple."""
-    if not raw_refresh:
-        raise _RefreshFailed("No refresh token")
-    try:
-        payload = decode_token(raw_refresh, TOKEN_TYPE_REFRESH)
-    except TokenError:
-        raise _RefreshFailed("Invalid refresh token")
-    if await is_payload_revoked(payload):
-        raise _RefreshFailed("Refresh token revoked")
-
-    jti = payload["jti"]
-    family = payload.get("fam") or jti
-    remaining = int(payload["exp"] - datetime.now(timezone.utc).timestamp())
-
-    if not await claim_rotation(jti, remaining):
-        cached = await await_rotation_result(jti)
-        if cached:
-            return cached
-        logger.warning("Refresh token reuse outside grace window; revoking family")
-        await revoke_family(family, settings.REFRESH_TOKEN_EXPIRE_DAYS * 24 * 3600)
-        await deny_token(jti, remaining)
-        raise _RefreshFailed("Refresh token already used")
-
-    result = await session.execute(select(User).where(User.email == payload["sub"]))
-    user = result.scalar_one_or_none()
-    if user is None or not user.is_active:
-        await invalidate_user_profile(payload["sub"])
-        raise _RefreshFailed("User not found or disabled")
-    token_ver = payload.get("ver")
-    if token_ver is not None and user.token_version != token_ver:
-        await invalidate_user_profile(payload["sub"])
-        raise _RefreshFailed("Session invalidated")
-
-    await set_cached_user_profile(user)
-    tokens = _mint(user.email, family, token_version=int(user.token_version or 1))
-    await store_rotation_result(jti, tokens, _ROTATION_GRACE_SECONDS)
-    return tokens
-
 
 @router.post("/refresh")
 @limiter.limit("60/hour")
@@ -458,12 +397,23 @@ async def refresh_session(
     response: Response,
     refresh_token: Optional[str] = Cookie(default=None, alias=REFRESH_COOKIE),
     session: AsyncSession = Depends(get_session),
+    state_redis: Any = Depends(get_state_redis),
+    cache_redis: Any = Depends(get_cache_redis),
+    session_config: SessionConfig = Depends(get_session_config),
     _: None = Depends(require_csrf),
 ):
     """Rotate the refresh token and issue a new access token."""
     try:
-        access, refresh, csrf = await _rotate_refresh(refresh_token, session)
-    except _RefreshFailed as exc:
+        tokens = await rotate_session(
+            refresh_token,
+            session=session,
+            redis=state_redis,
+            cache_redis=cache_redis,
+            grace_seconds=session_config.rotation_grace_seconds,
+            wait_timeout=session_config.rotation_wait_timeout,
+            wait_interval=session_config.rotation_wait_interval,
+        )
+    except SessionRefreshError as exc:
         failed = JSONResponse(
             status_code=401,
             content={"detail": str(exc)},
@@ -472,9 +422,9 @@ async def refresh_session(
         clear_auth_cookies(failed)
         return failed
 
-    set_auth_cookies(response, access, refresh, csrf)
+    set_auth_cookies(response, tokens.access_token, tokens.refresh_token, tokens.csrf_token)
     response.headers["Cache-Control"] = "private, no-store"
-    return {"status": "ok", "csrf_token": csrf}
+    return {"status": "ok", "csrf_token": tokens.csrf_token}
 
 
 @router.get("/resume")
@@ -484,6 +434,9 @@ async def resume_session(
     next: str = "/jobs",
     refresh_token: Optional[str] = Cookie(default=None, alias=REFRESH_COOKIE),
     session: AsyncSession = Depends(get_session),
+    state_redis: Any = Depends(get_state_redis),
+    cache_redis: Any = Depends(get_cache_redis),
+    session_config: SessionConfig = Depends(get_session_config),
 ):
     """
     Navigation-time refresh, used by the Next.js edge proxy.
@@ -499,8 +452,16 @@ async def resume_session(
         return reject
 
     try:
-        access, refresh, csrf = await _rotate_refresh(refresh_token, session)
-    except _RefreshFailed:
+        tokens = await rotate_session(
+            refresh_token,
+            session=session,
+            redis=state_redis,
+            cache_redis=cache_redis,
+            grace_seconds=session_config.rotation_grace_seconds,
+            wait_timeout=session_config.rotation_wait_timeout,
+            wait_interval=session_config.rotation_wait_interval,
+        )
+    except SessionRefreshError:
         to_login = RedirectResponse(f"/login?next={quote(target)}", status_code=303)
         to_login.headers["Cache-Control"] = "private, no-store"
         clear_auth_cookies(to_login)
@@ -508,7 +469,7 @@ async def resume_session(
 
     back = RedirectResponse(target, status_code=303)
     back.headers["Cache-Control"] = "private, no-store"
-    set_auth_cookies(back, access, refresh, csrf)
+    set_auth_cookies(back, tokens.access_token, tokens.refresh_token, tokens.csrf_token)
     return back
 
 
@@ -520,34 +481,18 @@ async def logout(
     bearer_token: Optional[str] = Depends(oauth2_scheme),
     access_token: Optional[str] = Cookie(default=None, alias=ACCESS_COOKIE),
     refresh_token: Optional[str] = Cookie(default=None, alias=REFRESH_COOKIE),
+    state_redis: Any = Depends(get_state_redis),
+    cache_redis: Any = Depends(get_cache_redis),
     _: None = Depends(require_csrf),
 ):
     """Revoke cookie and/or bearer tokens and the sign-in family, and clear cookies."""
-    now = datetime.now(timezone.utc).timestamp()
-    subjects = set()
-    candidates = (
-        (access_token, TOKEN_TYPE_ACCESS),
-        (bearer_token, TOKEN_TYPE_ACCESS),
-        (refresh_token, TOKEN_TYPE_REFRESH),
+    await revoke_session(
+        access_token=access_token,
+        bearer_token=bearer_token,
+        refresh_token=refresh_token,
+        redis=state_redis,
+        cache_redis=cache_redis,
     )
-    for raw, kind in candidates:
-        if not raw:
-            continue
-        try:
-            payload = decode_token(raw, kind)
-        except TokenError:
-            continue
-        ttl = int(payload["exp"] - now)
-        await deny_token(payload["jti"], ttl)
-        if kind == TOKEN_TYPE_REFRESH:
-            await delete_rotation_result(payload["jti"])
-        if payload.get("fam"):
-            await revoke_family(payload["fam"], settings.REFRESH_TOKEN_EXPIRE_DAYS * 24 * 3600)
-        subjects.add(payload["sub"])
-
-    for sub in subjects:
-        await invalidate_user_profile(sub)
-
     clear_auth_cookies(response)
     response.headers["Cache-Control"] = "private, no-store"
     return {"status": "logged_out"}
@@ -574,17 +519,18 @@ async def update_skills(
     skills_in: UserUpdate,
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
+    cache_redis: Any = Depends(get_cache_redis),
     _: None = Depends(require_csrf),
 ):
     response.headers["Cache-Control"] = "private, no-store"
     user = await session.get(User, current_user.id)
     if user is None or not user.is_active:
-        await invalidate_user_profile(current_user.email)
+        await invalidate_user_profile(current_user.email, redis=cache_redis)
         raise _CREDENTIALS_EXC
 
     user.skills = skills_in.skills
     session.add(user)
     await session.commit()
     await session.refresh(user)
-    await set_cached_user_profile(user)
+    await set_cached_user_profile(user, redis=cache_redis)
     return user

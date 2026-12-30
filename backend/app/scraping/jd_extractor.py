@@ -418,15 +418,6 @@ async def fetch_jd_with_source(
         return None, None
 
 
-async def fetch_jd(
-    apply_url: str,
-    source: str,
-    external_id: Optional[str] = None,
-) -> Optional[str]:
-    md, _ = await fetch_jd_with_source(apply_url, source, external_id)
-    return md
-
-
 class DomainRateLimiter:
     """
     Limits concurrent requests per target host domain and spaces requests politely.

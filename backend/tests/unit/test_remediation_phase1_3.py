@@ -59,8 +59,7 @@ async def test_generate_embedding_sets_output_dimensionality_and_normalizes(monk
     fake_client.aio.models.embed_content = AsyncMock(
         return_value=SimpleNamespace(embeddings=[SimpleNamespace(values=[3.0, 4.0, 0.0, 0.0])])
     )
-    with patch("app.ai.embedder._get_client", return_value=fake_client):
-        vec = await generate_embedding("hello world", task_type="RETRIEVAL_QUERY")
+    vec = await generate_embedding("hello world", task_type="RETRIEVAL_QUERY", client=fake_client)
 
     call_kwargs = fake_client.aio.models.embed_content.call_args.kwargs
     assert call_kwargs["config"].output_dimensionality == 4
@@ -87,13 +86,11 @@ async def test_verify_model_checks_both_models_and_tolerates_transient(monkeypat
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-key")
     fake_client = MagicMock()
     fake_client.aio.models.get = AsyncMock(side_effect=[None, RuntimeError("404 not found")])
-    with patch("app.ai.gemini_client._get_client", return_value=fake_client):
-        with pytest.raises(GeminiConfigError, match="EMBEDDING_MODEL"):
-            await verify_model()
+    with pytest.raises(GeminiConfigError, match="EMBEDDING_MODEL"):
+        await verify_model(client=fake_client)
 
     fake_client.aio.models.get = AsyncMock(side_effect=RuntimeError("503 Service Unavailable"))
-    with patch("app.ai.gemini_client._get_client", return_value=fake_client):
-        await verify_model()  # transient error warns without crashing boot
+    await verify_model(client=fake_client)  # transient error warns without crashing boot
 
 
 @pytest.mark.integration
@@ -107,16 +104,27 @@ async def test_semantic_search_rejects_whitespace_only_query(client: AsyncClient
 
 
 @pytest.mark.integration
-async def test_stats_degrades_gracefully_on_cache_redis_error(client: AsyncClient, monkeypatch):
+async def test_stats_degrades_gracefully_on_cache_redis_error(client: AsyncClient):
+    from app.core.redis import get_cache_redis
+    from app.main import app
+
     broken = MagicMock()
     broken.get = AsyncMock(side_effect=RedisError("redis down"))
-    broken.set = AsyncMock(side_effect=RedisError("redis down"))
-    monkeypatch.setattr("app.api.v1.stats.get_cache_redis", AsyncMock(return_value=broken))
+    broken.setex = AsyncMock(side_effect=RedisError("redis down"))
+    prev_override = app.dependency_overrides.get(get_cache_redis)
+    app.dependency_overrides[get_cache_redis] = lambda: broken
+    try:
+        res = await client.get("/api/v1/stats/")
+    finally:
+        if prev_override is not None:
+            app.dependency_overrides[get_cache_redis] = prev_override
+        else:
+            app.dependency_overrides.pop(get_cache_redis, None)
 
-    res = await client.get("/api/v1/stats/")
     assert res.status_code == 200
     assert res.headers["cache-control"] == "public, max-age=60"
     assert "active_jobs" in res.json()
+    broken.get.assert_awaited_once()
 
 
 # ── Phase 2: Auth, BFLA, SSE pool, rate limits, tasks ────────────────────
@@ -317,10 +325,10 @@ def test_ats_host_matching_enforces_dot_boundary():
 @pytest.mark.unit
 def test_url_guard_rejects_non_web_ports():
     public = ipaddress.ip_address("93.184.216.34")
-    with patch("app.core.url_guard._resolve", return_value=[public]):
-        assert resolve_crawl_target("https://example.com/a").port == 443
-        with pytest.raises(UnsafeUrlError, match="not allowed"):
-            resolve_crawl_target("http://example.com:6379/")
+    resolver = lambda _host: [public]
+    assert resolve_crawl_target("https://example.com/a", resolver=resolver).port == 443
+    with pytest.raises(UnsafeUrlError, match="not allowed"):
+        resolve_crawl_target("http://example.com:6379/", resolver=resolver)
 
 
 @pytest.mark.unit
@@ -333,12 +341,15 @@ async def test_http_scraper_strips_cookie_on_cross_host_redirect():
         record_success=AsyncMock(),
         record_failure=AsyncMock(),
     )
-    with patch("app.core.url_guard._resolve", return_value=[public]), patch(
-        "app.scraping.http_scraper.circuit_breaker", cb
-    ), patch("app.scraping.http_scraper.requests.get", side_effect=[r1, r2]) as get:
-        out = await TLSImpersonateScraper().fetch_page(
-            "https://linkedin.com/jobs", headers={"Cookie": "li_at=SECRET"}
-        )
+    get = MagicMock(side_effect=[r1, r2])
+    scraper = TLSImpersonateScraper(
+        transport=get,
+        resolver=lambda _host: [public],
+        circuit_breaker=cb,
+    )
+    out = await scraper.fetch_page(
+        "https://linkedin.com/jobs", headers={"Cookie": "li_at=SECRET"}
+    )
 
     assert out == "ok"
     assert "Cookie" in get.call_args_list[0].kwargs["headers"]

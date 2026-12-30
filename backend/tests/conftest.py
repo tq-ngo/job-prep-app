@@ -25,8 +25,9 @@ from sqlmodel import SQLModel
 
 from app.main import app
 from app.config import settings
+from app.api.v1.sse import get_sse_session_factory
 from app.core.database import get_session
-from app.core.redis import get_redis_pool
+from app.core.redis import get_cache_redis, get_state_redis
 from app.core.security import (
     create_access_token,
     create_refresh_token,
@@ -58,7 +59,7 @@ async def fake_redis():
 
 @pytest.fixture(autouse=True)
 def patch_redis_and_limiter(fake_redis, monkeypatch):
-    """Ensure all redis pool calls and slowapi limiter use in-memory fake redis."""
+    """Disable slowapi limiter and route central Redis fallback to in-memory fake redis."""
     from app.core.metrics import reset_metrics_state
     from app.core.rate_limit import limiter
 
@@ -69,19 +70,6 @@ def patch_redis_and_limiter(fake_redis, monkeypatch):
         return fake_redis
 
     monkeypatch.setattr("app.core.redis.get_redis_pool", _mock_get_redis_pool)
-    monkeypatch.setattr("app.core.redis.get_cache_redis", _mock_get_redis_pool)
-    monkeypatch.setattr("app.core.auth_cookies.get_redis_pool", _mock_get_redis_pool)
-    monkeypatch.setattr("app.core.user_cache.get_redis_pool", _mock_get_redis_pool)
-    monkeypatch.setattr("app.core.user_cache.get_cache_redis", _mock_get_redis_pool)
-    monkeypatch.setattr("app.core.google_oauth.get_redis_pool", _mock_get_redis_pool)
-    monkeypatch.setattr("app.api.v1.auth.get_redis_pool", _mock_get_redis_pool)
-    monkeypatch.setattr("app.api.v1.jobs.get_cache_redis", _mock_get_redis_pool)
-    monkeypatch.setattr("app.api.v1.stats.get_cache_redis", _mock_get_redis_pool)
-    monkeypatch.setattr("app.api.v1.search.get_redis_pool", _mock_get_redis_pool)
-    monkeypatch.setattr("app.api.v1.search.get_cache_redis", _mock_get_redis_pool)
-    monkeypatch.setattr("app.api.v1.sse.get_redis_pool", _mock_get_redis_pool)
-    monkeypatch.setattr("app.core.task_ops.get_redis_pool", _mock_get_redis_pool)
-    monkeypatch.setattr("app.core.http_hygiene.get_redis_pool", _mock_get_redis_pool)
 
 
 @pytest.fixture
@@ -134,8 +122,9 @@ async def client(
         yield mock_db_session
 
     app.dependency_overrides[get_session] = lambda: mock_db_session
-    app.dependency_overrides[get_redis_pool] = lambda: fake_redis
-    monkeypatch.setattr("app.api.v1.sse._session_factory", _mock_session_factory)
+    app.dependency_overrides[get_sse_session_factory] = lambda: _mock_session_factory
+    app.dependency_overrides[get_state_redis] = lambda: fake_redis
+    app.dependency_overrides[get_cache_redis] = lambda: fake_redis
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:

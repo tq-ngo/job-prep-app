@@ -4,8 +4,8 @@ from datetime import timedelta
 from typing import Any, Awaitable, Callable, Dict, List, Set, Tuple
 
 from cachetools import LRUCache
-from sqlalchemy import and_, case, func, literal_column, select, text, tuple_, update
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import String, all_, and_, bindparam, case, func, literal_column, select, text, tuple_, update
+from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.datetime_utils import utc_now
@@ -13,7 +13,7 @@ from app.core.events import KIND_CREATED, job_event_payload, publish_job_event
 from app.core.redis import create_worker_cache_redis, create_worker_redis
 from app.models.job import Job
 from app.scraping.categorize import categorize, company_domain
-from app.scraping.dedup import dedup_engine
+from app.scraping.dedup import generate_fingerprint
 from app.scraping.sponsorship import classify_sponsorship
 
 logger = logging.getLogger(__name__)
@@ -66,13 +66,99 @@ class DatabaseSyncService:
     spending network on job-description extraction.
     """
 
-    def __init__(self, session: AsyncSession):
+    def __init__(
+        self,
+        session: AsyncSession,
+        *,
+        redis=None,
+        cache_redis=None,
+        seen_cache: LRUCache | None = None,
+    ):
         self.session = session
+        self._redis = redis
+        self._cache_redis = cache_redis
+        self._seen_cache = seen_cache if seen_cache is not None else _seen_jobs_cache
+
+    def _is_postgres(self) -> bool:
+        bind = self.session.get_bind()
+        return bind is not None and bind.dialect.name == "postgresql"
+
+    async def _invalidate_count_cache(self, cache_redis=None) -> None:
+        redis = cache_redis if cache_redis is not None else self._cache_redis
+        if redis is not None:
+            await invalidate_jobs_count_cache(redis)
+            return
+        client = create_worker_cache_redis()
+        try:
+            await invalidate_jobs_count_cache(client)
+        finally:
+            await client.aclose(close_connection_pool=True)
+
+    async def _finalize_deactivation(
+        self, deactivated_hashes: List[Any], *, cache_redis=None
+    ) -> int:
+        if deactivated_hashes:
+            await self.relink_hashes({h for h in deactivated_hashes if h})
+        await self.session.commit()
+        if deactivated_hashes:
+            await self._invalidate_count_cache(cache_redis=cache_redis)
+        return len(deactivated_hashes)
+
+    async def deactivate_unseen_github(
+        self,
+        source_urls: List[str],
+        seen_external_ids: List[str],
+        *,
+        cache_redis=None,
+    ) -> int:
+        """Deactivate GitHub jobs missing from the latest scrape, relink duplicates, and bump count cache."""
+        if not source_urls or not seen_external_ids:
+            return 0
+        if self._is_postgres():
+            unseen_filter = Job.external_id != all_(
+                bindparam("seen_ids", seen_external_ids, type_=ARRAY(String))
+            )
+        else:
+            unseen_filter = Job.external_id.notin_(seen_external_ids)
+        stmt = (
+            update(Job)
+            .where(Job.source == "github")
+            .where(Job.source_url.in_(source_urls))
+            .where(unseen_filter)
+            .where(Job.is_active == True)  # noqa: E712
+            .values(is_active=False)
+            .returning(Job.canonical_hash)
+        )
+        deactivated = (await self.session.execute(stmt)).scalars().all()
+        return await self._finalize_deactivation(list(deactivated), cache_redis=cache_redis)
+
+    async def deactivate_stale_jobs(
+        self,
+        source: str,
+        max_age_days: int,
+        *,
+        cache_redis=None,
+    ) -> int:
+        """Deactivate jobs for `source` unseen for `max_age_days`, relink duplicates, and bump count cache."""
+        cutoff = utc_now() - timedelta(days=max_age_days)
+        stmt = (
+            update(Job)
+            .where(Job.source == source)
+            .where(Job.is_active == True)  # noqa: E712
+            .where(Job.scraped_at < cutoff)
+            .values(is_active=False)
+            .returning(Job.canonical_hash)
+        )
+        deactivated = (await self.session.execute(stmt)).scalars().all()
+        return await self._finalize_deactivation(list(deactivated), cache_redis=cache_redis)
 
     async def sync_batch(
         self,
         job_records: List[Dict[str, Any]],
         fetch_descriptions: DescriptionFetcher,
+        *,
+        redis=None,
+        cache_redis=None,
     ) -> Dict[str, int]:
         stats = {"inserted": 0, "updated": 0, "skipped": 0, "linked": 0, "descriptions": 0}
         if not job_records:
@@ -81,12 +167,20 @@ class DatabaseSyncService:
         records = self._collapse_intra_batch(job_records)
         self._attach_fingerprints(records)
 
-        state_redis = create_worker_redis()
-        cache_redis = create_worker_cache_redis()
+        state_redis = redis if redis is not None else self._redis
+        owns_state_redis = state_redis is None
+        if owns_state_redis:
+            state_redis = create_worker_redis()
+
+        effective_cache_redis = cache_redis if cache_redis is not None else self._cache_redis
+        owns_cache_redis = effective_cache_redis is None
+        if owns_cache_redis:
+            effective_cache_redis = create_worker_cache_redis()
+
         try:
-            known = await self._known_from_cache(records, cache_redis)
+            known = await self._known_from_cache(records, effective_cache_redis)
             needs_upsert, already_synced, cacheable_existing = await self._classify_in_db(
-                records, known, cache_redis
+                records, known, effective_cache_redis
             )
 
             reactivated_hashes: Set[str] = set()
@@ -121,7 +215,7 @@ class DatabaseSyncService:
             await self._publish_created(inserted_ids, state_redis)
 
             if inserted_ids or stats["linked"] or reactivated_hashes:
-                await invalidate_jobs_count_cache(cache_redis)
+                await invalidate_jobs_count_cache(effective_cache_redis)
 
             # Only cache keys that actually HAVE a description in L1/L2 `seen:jobs`.
             # Rows whose JD failed stay out of the 90-day cache so JD_RETRY_AFTER (7d)
@@ -129,17 +223,19 @@ class DatabaseSyncService:
             keys_to_cache = list(cacheable_existing) + [
                 _key(r) for r in needs_upsert if r.get("description")
             ]
-            await self._mark_synced(keys_to_cache, cache_redis)
+            await self._mark_synced(keys_to_cache, effective_cache_redis)
             return stats
         finally:
-            await state_redis.aclose(close_connection_pool=True)
-            await cache_redis.aclose(close_connection_pool=True)
+            if owns_state_redis:
+                await state_redis.aclose(close_connection_pool=True)
+            if owns_cache_redis:
+                await effective_cache_redis.aclose(close_connection_pool=True)
 
     # ── L1 + L2 ─────────────────────────────────────────────────────────
 
     async def _known_from_cache(self, records: List[Dict[str, Any]], redis) -> Set[Key]:
         keys = [_key(r) for r in records]
-        known = {k for k in keys if k in _seen_jobs_cache}
+        known = {k for k in keys if k in self._seen_cache}
 
         l2_candidates = [k for k in keys if k not in known]
         if l2_candidates:
@@ -148,7 +244,7 @@ class DatabaseSyncService:
             for k, score in zip(l2_candidates, scores):
                 if score is not None and float(score) >= cutoff:
                     known.add(k)
-                    _seen_jobs_cache[k] = True
+                    self._seen_cache[k] = True
         return known
 
     # ── L3 ──────────────────────────────────────────────────────────────
@@ -169,7 +265,7 @@ class DatabaseSyncService:
                     len(known) - present, len(known),
                 )
                 for k in known:
-                    _seen_jobs_cache.pop(k, None)
+                    self._seen_cache.pop(k, None)
                 if cache_redis is not None:
                     try:
                         await cache_redis.zrem(_SEEN_ZSET, *[_member(k) for k in known])
@@ -256,7 +352,7 @@ class DatabaseSyncService:
         for r in records:
             company, title = r.get("company") or "", r.get("title") or ""
             if company and title:
-                r["canonical_hash"] = dedup_engine.generate_fingerprint(
+                r["canonical_hash"] = generate_fingerprint(
                     company, title, r.get("location") or ""
                 )
             r["category"] = categorize(company, title)
@@ -266,6 +362,8 @@ class DatabaseSyncService:
             r["sponsorship_label"] = spons["label"]
 
     async def _upsert(self, records: List[Dict[str, Any]]) -> List[Any]:
+        if not self._is_postgres():
+            return await self._upsert_portable(records)
         all_keys = set()
         for r in records:
             all_keys.update(r.keys())
@@ -313,6 +411,47 @@ class DatabaseSyncService:
         )
         return [row.id for row in result if row.inserted]
 
+    async def _upsert_portable(self, records: List[Dict[str, Any]]) -> List[Any]:
+        """Dialect-portable equivalent of `_upsert` for non-PostgreSQL backends (e.g. SQLite tests)."""
+        keys = [_key(r) for r in records]
+        existing_rows = (
+            await self.session.execute(
+                select(Job).where(tuple_(Job.external_id, Job.source).in_(keys))
+            )
+        ).scalars().all()
+        existing_by_key = {(row.external_id, row.source): row for row in existing_rows}
+
+        inserted_jobs: List[Job] = []
+        for r in records:
+            k = _key(r)
+            existing = existing_by_key.get(k)
+            if existing is not None:
+                for col in _UPDATABLE_COLUMNS:
+                    if col in r:
+                        setattr(existing, col, r[col])
+                if "description" in r:
+                    had_no_desc = existing.description is None
+                    if r.get("description") is not None:
+                        existing.description = r["description"]
+                    if r.get("description_fetched_at") is not None:
+                        existing.description_fetched_at = r["description_fetched_at"]
+                    if r.get("sponsorship_status") is not None:
+                        existing.sponsorship_status = r["sponsorship_status"]
+                    if r.get("sponsorship_label") is not None:
+                        existing.sponsorship_label = r["sponsorship_label"]
+                    if had_no_desc and r.get("description") is not None:
+                        existing.scrape_status = "raw"
+                if "description_source" in r and r.get("description_source") is not None:
+                    existing.description_source = r["description_source"]
+            else:
+                payload = {col: val for col, val in r.items() if hasattr(Job, col)}
+                job = Job(**payload)
+                self.session.add(job)
+                inserted_jobs.append(job)
+
+        await self.session.flush()
+        return [job.id for job in inserted_jobs]
+
     async def _publish_created(self, inserted_ids: List[Any], redis) -> None:
         if not inserted_ids:
             return
@@ -333,6 +472,8 @@ class DatabaseSyncService:
     async def relink_hashes(self, hashes: Set[str]) -> int:
         if not hashes:
             return 0
+        if not self._is_postgres():
+            return await self._relink_hashes_portable(hashes)
         await self.session.execute(
             text("SELECT pg_advisory_xact_lock(:key)"), {"key": _RELINK_LOCK_KEY}
         )
@@ -384,6 +525,46 @@ class DatabaseSyncService:
         )
         return result.rowcount or 0
 
+    async def _relink_hashes_portable(self, hashes: Set[str]) -> int:
+        """Dialect-portable equivalent of `relink_hashes` for non-PostgreSQL backends (e.g. SQLite tests)."""
+        rows = (
+            await self.session.execute(
+                select(Job).where(Job.canonical_hash.in_(sorted(hashes)))
+            )
+        ).scalars().all()
+        groups: Dict[str, List[Job]] = {}
+        for row in rows:
+            if row.canonical_hash:
+                groups.setdefault(row.canonical_hash, []).append(row)
+
+        updated = 0
+        for group in groups.values():
+            group.sort(key=lambda r: (not r.is_active, r.first_seen_at, str(r.id)))
+            canonical = group[0]
+            source_counts: Dict[str, int] = {}
+            for row in group:
+                source_counts[row.source] = source_counts.get(row.source, 0) + 1
+                source_rank = source_counts[row.source]
+                if row.id == canonical.id:
+                    new_canonical_id = None
+                elif row.source == canonical.source:
+                    new_canonical_id = (
+                        canonical.id if row.apply_url == canonical.apply_url else None
+                    )
+                elif source_rank == 1:
+                    new_canonical_id = canonical.id
+                else:
+                    new_canonical_id = None
+
+                if row.canonical_id != new_canonical_id:
+                    await self.session.execute(
+                        update(Job)
+                        .where(Job.id == row.id)
+                        .values(canonical_id=new_canonical_id)
+                    )
+                    updated += 1
+        return updated
+
     # ── Cache population ────────────────────────────────────────────────
 
     async def _mark_synced(self, keys: List[Key], redis) -> None:
@@ -395,4 +576,4 @@ class DatabaseSyncService:
         pipe.zremrangebyscore(_SEEN_ZSET, "-inf", now - _SEEN_TTL_SECONDS)
         await pipe.execute()
         for k in keys:
-            _seen_jobs_cache[k] = True
+            self._seen_cache[k] = True

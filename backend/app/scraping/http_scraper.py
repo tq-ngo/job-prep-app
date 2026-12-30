@@ -1,7 +1,8 @@
 import asyncio
+import inspect
 import random
 import logging
-from typing import Optional, Dict, Any
+from typing import Any, Awaitable, Callable, Dict, Iterable, Optional
 from urllib.parse import urlparse, urljoin
 from curl_cffi import CurlOpt, requests
 
@@ -31,6 +32,11 @@ class TLSImpersonateScraper:
         self,
         proxy_url: Optional[str] = None,
         proxy_urls: Optional[list[str]] = None,
+        *,
+        transport: Optional[Callable[..., Any]] = None,
+        resolver: Optional[Callable[[str], Iterable[Any]]] = None,
+        circuit_breaker: Any = None,
+        sleep_fn: Optional[Callable[[float], Awaitable[None]]] = None,
     ):
         pool: list[str] = []
         for candidate in ([proxy_url] if proxy_url else []) + list(proxy_urls or []):
@@ -40,6 +46,10 @@ class TLSImpersonateScraper:
         self.proxy_urls = pool
         self.proxy_url = pool[0] if pool else None
         self._proxy_index = 0
+        self._transport = transport
+        self._resolver = resolver
+        self._circuit_breaker = circuit_breaker
+        self._sleep_fn = sleep_fn
         self.default_headers = {
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
@@ -76,9 +86,17 @@ class TLSImpersonateScraper:
         credential stripping, and response-size caps.
         """
         base_headers = {**self.default_headers, **(headers or {})}
+        cb = self._circuit_breaker if self._circuit_breaker is not None else circuit_breaker
+        transport = self._transport if self._transport is not None else requests.get
+        sleep = self._sleep_fn if self._sleep_fn is not None else asyncio.sleep
+
+        def _resolve_target(target_url: str) -> CrawlTarget:
+            if self._resolver is not None:
+                return resolve_crawl_target(target_url, resolver=self._resolver)
+            return resolve_crawl_target(target_url)
 
         try:
-            target = await asyncio.to_thread(resolve_crawl_target, url)
+            target = await asyncio.to_thread(_resolve_target, url)
         except UnsafeUrlError as exc:
             logger.error("Refusing to fetch unsafe URL %s: %s", url, exc)
             return None
@@ -88,7 +106,7 @@ class TLSImpersonateScraper:
         async def _admit(domain: str) -> bool:
             if domain in admitted:
                 return True
-            if not await circuit_breaker.allow_request(domain):
+            if not await cb.allow_request(domain):
                 logger.warning("Circuit breaker OPEN for %s — skipping fetch", domain)
                 return False
             admitted.add(domain)
@@ -110,16 +128,27 @@ class TLSImpersonateScraper:
                 while True:
                     pin = hop.curl_resolve() if not proxies else []
                     curl_opts = {CurlOpt.RESOLVE: pin} if pin else None
-                    response = await asyncio.to_thread(
-                        requests.get,
-                        hop.url,
-                        headers=hop_headers,
-                        impersonate="chrome120",
-                        proxies=proxies,
-                        timeout=15,
-                        allow_redirects=False,
-                        curl_options=curl_opts,
-                    )
+                    if inspect.iscoroutinefunction(transport):
+                        response = await transport(
+                            hop.url,
+                            headers=hop_headers,
+                            impersonate="chrome120",
+                            proxies=proxies,
+                            timeout=15,
+                            allow_redirects=False,
+                            curl_options=curl_opts,
+                        )
+                    else:
+                        response = await asyncio.to_thread(
+                            transport,
+                            hop.url,
+                            headers=hop_headers,
+                            impersonate="chrome120",
+                            proxies=proxies,
+                            timeout=15,
+                            allow_redirects=False,
+                            curl_options=curl_opts,
+                        )
 
                     # Handle 3xx redirects manually to validate destination against SSRF guard
                     if response.status_code in (301, 302, 303, 307, 308):
@@ -130,7 +159,7 @@ class TLSImpersonateScraper:
                         next_url = urljoin(hop.url, loc)
                         prev_host = hop.host
                         try:
-                            hop = await asyncio.to_thread(resolve_crawl_target, next_url)
+                            hop = await asyncio.to_thread(_resolve_target, next_url)
                         except UnsafeUrlError as ssrf_err:
                             logger.error(
                                 "Redirect to unsafe URL blocked (%s -> %s): %s",
@@ -161,7 +190,7 @@ class TLSImpersonateScraper:
                         if text and len(text.encode("utf-8", errors="ignore")) > MAX_RESPONSE_BYTES:
                             logger.warning("Response body exceeded %d bytes from %s", MAX_RESPONSE_BYTES, hop.url)
                             return None
-                        await circuit_breaker.record_success(domain)
+                        await cb.record_success(domain)
                         return text
                     elif response.status_code in _RETRYABLE_STATUSES:
                         failed_domain = domain
@@ -181,24 +210,12 @@ class TLSImpersonateScraper:
             if attempt < max_retries:
                 jitter = random.uniform(0.5, 1.5)
                 backoff_delay = (base_backoff * (2 ** (attempt - 1))) + jitter
-                await asyncio.sleep(backoff_delay)
+                await sleep(backoff_delay)
 
         if failed_domain:
-            await circuit_breaker.record_failure(failed_domain)
+            await cb.record_failure(failed_domain)
         logger.error("Failed to fetch %s after %d retries.", url, max_retries)
         return None
-
-    async def fetch(self, url: str, max_retries: int = 3) -> Optional[Any]:
-        """Alias for fetch_page that returns an object with a text attribute for compatibility."""
-        text = await self.fetch_page(url, max_retries=max_retries)
-        if text is None:
-            return None
-
-        class ResponseWrapper:
-            def __init__(self, t):
-                self.text = t
-
-        return ResponseWrapper(text)
 
 
 http_scraper = TLSImpersonateScraper()

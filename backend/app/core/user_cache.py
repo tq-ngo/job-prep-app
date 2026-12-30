@@ -8,8 +8,7 @@ from pydantic import BaseModel, ValidationError
 from redis.exceptions import RedisError
 
 from app.config import settings
-from app.core.auth_cookies import revocation_keys
-from app.core.redis import get_cache_redis, get_redis_pool
+from app.core import redis as core_redis
 from app.models.users import User
 
 logger = logging.getLogger(__name__)
@@ -71,15 +70,15 @@ def _parse_profile(raw: str) -> Optional[CachedUserProfile]:
 
 
 async def _resolve_state_redis(redis: Optional[Any]):
-    return redis if redis is not None else await get_redis_pool()
+    return redis if redis is not None else await core_redis.get_redis_pool()
 
 
 async def _resolve_cache_redis(redis: Optional[Any]):
     if redis is not None:
         return redis
     if not settings.REDIS_CACHE_URL.strip() or settings.REDIS_CACHE_URL.strip() == settings.REDIS_URL:
-        return await get_redis_pool()
-    return await get_cache_redis()
+        return await core_redis.get_redis_pool()
+    return await core_redis.get_cache_redis()
 
 
 async def get_cached_user_profile(
@@ -131,12 +130,16 @@ async def invalidate_user_profile(email: str, redis: Optional[Any] = None) -> No
 
 
 async def check_revocation_and_get_profile(
-    payload: Dict[str, Any], redis: Optional[Any] = None
+    payload: Dict[str, Any],
+    redis: Optional[Any] = None,
+    cache_redis: Optional[Any] = None,
 ) -> Tuple[bool, Optional[CachedUserProfile]]:
     """
     Check JWT revocation (state Redis) and fetch `user:profile:{sub}` (cache Redis).
     When both point to the same Redis instance, pipelines both in one RTT.
     """
+    from app.core.session_auth import revocation_keys
+
     rev_keys = revocation_keys(payload)
     email = payload.get("sub") or ""
     cache_enabled = settings.USER_PROFILE_CACHE_TTL_SECONDS > 0 and bool(email)
@@ -147,9 +150,15 @@ async def check_revocation_and_get_profile(
     state_client = await _resolve_state_redis(redis)
     profile_key = user_profile_key(email) if cache_enabled else ""
     same_instance = (
-        redis is not None
-        or not settings.REDIS_CACHE_URL.strip()
-        or settings.REDIS_CACHE_URL.strip() == settings.REDIS_URL
+        (redis is not None and (cache_redis is None or cache_redis is redis))
+        or (
+            redis is None
+            and cache_redis is None
+            and (
+                not settings.REDIS_CACHE_URL.strip()
+                or settings.REDIS_CACHE_URL.strip() == settings.REDIS_URL
+            )
+        )
     )
 
     if same_instance:
@@ -174,7 +183,7 @@ async def check_revocation_and_get_profile(
         cache_client = None
         if cache_enabled:
             try:
-                cache_client = await _resolve_cache_redis(None)
+                cache_client = await _resolve_cache_redis(cache_redis)
                 raw = await cache_client.get(profile_key)
             except RedisError as exc:
                 logger.warning("User profile cache read failed: %s", exc)

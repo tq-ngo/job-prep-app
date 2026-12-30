@@ -1,114 +1,193 @@
 """
-TLSImpersonateScraper redirect handling and SSRF checks.
-
-curl_cffi isn't httpx, so respx can't intercept it; `requests.get` is
-patched directly and DNS goes through a patched url_guard._resolve.
+TLSImpersonateScraper redirect handling, SSRF checks, retries, and circuit breaker
+integration tested via injected transport, DNS resolver, circuit breaker, and sleep seams.
 """
 import ipaddress
-from unittest.mock import AsyncMock, MagicMock, patch
+from dataclasses import dataclass, field
 
 import pytest
 from curl_cffi import CurlOpt
 
+from app.scraping import jd_extractor
+from app.scraping.circuit_breaker import CircuitBreaker, CircuitState, FAILURE_THRESHOLD
 from app.scraping.http_scraper import TLSImpersonateScraper
 
 PUBLIC = ipaddress.ip_address("93.184.216.34")
 PRIVATE = ipaddress.ip_address("10.0.0.7")
 
 
-def _response(status: int, text: str = "", location: str | None = None):
-    resp = MagicMock()
-    resp.status_code = status
-    resp.text = text
-    resp.headers = {"location": location} if location else {}
-    return resp
+@dataclass
+class FakeResponse:
+    status_code: int
+    text: str = ""
+    headers: dict = field(default_factory=dict)
 
 
-@pytest.fixture
-def breaker():
-    cb = MagicMock()
-    cb.allow_request = AsyncMock(return_value=True)
-    cb.record_success = AsyncMock()
-    cb.record_failure = AsyncMock()
-    with patch("app.scraping.http_scraper.circuit_breaker", cb):
-        yield cb
+class FakeTransport:
+    def __init__(self, responses: list[FakeResponse]):
+        self._responses = list(responses)
+        self.calls: list[dict] = []
+
+    def __call__(self, url: str, **kwargs):
+        self.calls.append({"url": url, **kwargs})
+        if len(self._responses) == 1:
+            return self._responses[0]
+        return self._responses.pop(0)
+
+
+class RecordingBreaker:
+    def __init__(self, *, allow: bool = True):
+        self.allow = allow
+        self.allowed: list[str] = []
+        self.successes: list[str] = []
+        self.failures: list[str] = []
+
+    async def allow_request(self, domain: str) -> bool:
+        self.allowed.append(domain)
+        return self.allow
+
+    async def record_success(self, domain: str) -> None:
+        self.successes.append(domain)
+
+    async def record_failure(self, domain: str) -> None:
+        self.failures.append(domain)
 
 
 def _resolver(mapping: dict):
-    def resolve(host):
+    def resolve(host: str):
         return [mapping[host]]
+
     return resolve
 
 
 @pytest.mark.unit
-async def test_follows_safe_redirect_and_pins_each_hop(breaker):
-    responses = [
-        _response(302, location="https://jobs.example.org/posting/1"),
-        _response(200, text="<html>JD</html>"),
-    ]
-    with patch(
-        "app.core.url_guard._resolve",
-        side_effect=_resolver({"example.com": PUBLIC, "jobs.example.org": PUBLIC}),
-    ), patch("app.scraping.http_scraper.requests.get", side_effect=responses) as get:
-        text = await TLSImpersonateScraper().fetch_page("https://example.com/apply")
+async def test_follows_safe_redirect_and_pins_each_hop():
+    transport = FakeTransport(
+        [
+            FakeResponse(302, headers={"location": "https://jobs.example.org/posting/1"}),
+            FakeResponse(200, text="<html>JD</html>"),
+        ]
+    )
+    breaker = RecordingBreaker()
+    scraper = TLSImpersonateScraper(
+        transport=transport,
+        resolver=_resolver({"example.com": PUBLIC, "jobs.example.org": PUBLIC}),
+        circuit_breaker=breaker,
+    )
+
+    text = await scraper.fetch_page("https://example.com/apply")
 
     assert text == "<html>JD</html>"
-    pins = [call.kwargs["curl_options"][CurlOpt.RESOLVE] for call in get.call_args_list]
+    pins = [call["curl_options"][CurlOpt.RESOLVE] for call in transport.calls]
     assert pins == [
         ["example.com:443:93.184.216.34"],
         ["jobs.example.org:443:93.184.216.34"],
     ]
-    breaker.record_success.assert_awaited_once_with("jobs.example.org")
+    assert breaker.successes == ["jobs.example.org"]
 
 
 @pytest.mark.unit
-async def test_blocks_redirect_to_private_address(breaker):
-    with patch(
-        "app.core.url_guard._resolve",
-        side_effect=_resolver({"example.com": PUBLIC, "internal.example.com": PRIVATE}),
-    ), patch(
-        "app.scraping.http_scraper.requests.get",
-        return_value=_response(302, location="http://internal.example.com/admin"),
-    ) as get:
-        text = await TLSImpersonateScraper().fetch_page("https://example.com/apply")
+async def test_blocks_redirect_to_private_address():
+    transport = FakeTransport(
+        [FakeResponse(302, headers={"location": "http://internal.example.com/admin"})]
+    )
+    scraper = TLSImpersonateScraper(
+        transport=transport,
+        resolver=_resolver({"example.com": PUBLIC, "internal.example.com": PRIVATE}),
+        circuit_breaker=RecordingBreaker(),
+    )
+
+    text = await scraper.fetch_page("https://example.com/apply")
 
     assert text is None
-    assert get.call_count == 1  # the private hop is never requested
+    assert len(transport.calls) == 1  # the private hop is never requested
 
 
 @pytest.mark.unit
-async def test_redirect_without_location_is_terminal(breaker):
-    with patch("app.core.url_guard._resolve", return_value=[PUBLIC]), patch(
-        "app.scraping.http_scraper.requests.get", return_value=_response(302)
-    ) as get:
-        text = await TLSImpersonateScraper().fetch_page("https://example.com/x")
+async def test_redirect_without_location_is_terminal():
+    transport = FakeTransport([FakeResponse(302)])
+    scraper = TLSImpersonateScraper(
+        transport=transport,
+        resolver=lambda _host: [PUBLIC],
+        circuit_breaker=RecordingBreaker(),
+    )
+
+    text = await scraper.fetch_page("https://example.com/x")
 
     assert text is None
-    assert get.call_count == 1  # not retried
+    assert len(transport.calls) == 1  # not retried
 
 
 @pytest.mark.unit
-async def test_proxy_disables_pinning(breaker):
-    with patch("app.core.url_guard._resolve", return_value=[PUBLIC]), patch(
-        "app.scraping.http_scraper.requests.get", return_value=_response(200, "ok")
-    ) as get:
-        await TLSImpersonateScraper(proxy_url="http://proxy:3128").fetch_page(
-            "https://example.com/x"
-        )
+async def test_strips_sensitive_headers_on_cross_host_redirect():
+    transport = FakeTransport(
+        [
+            FakeResponse(302, headers={"location": "https://other.org/next"}),
+            FakeResponse(200, text="ok"),
+        ]
+    )
+    scraper = TLSImpersonateScraper(
+        transport=transport,
+        resolver=lambda _host: [PUBLIC],
+        circuit_breaker=RecordingBreaker(),
+    )
 
-    assert get.call_args.kwargs["curl_options"] is None
+    text = await scraper.fetch_page(
+        "https://linkedin.com/jobs",
+        headers={"Cookie": "li_at=SECRET", "Authorization": "Bearer secret"},
+    )
+
+    assert text == "ok"
+    assert "Cookie" in transport.calls[0]["headers"]
+    assert "Authorization" in transport.calls[0]["headers"]
+    assert "Cookie" not in transport.calls[1]["headers"]
+    assert "Authorization" not in transport.calls[1]["headers"]
 
 
 @pytest.mark.unit
-async def test_retries_charge_breaker_once(breaker):
-    with patch("app.core.url_guard._resolve", return_value=[PUBLIC]), patch(
-        "app.scraping.http_scraper.requests.get", return_value=_response(429)
-    ) as get, patch("app.scraping.http_scraper.asyncio.sleep", new=AsyncMock()):
-        text = await TLSImpersonateScraper().fetch_page("https://example.com/x", max_retries=3)
+async def test_proxy_disables_pinning():
+    transport = FakeTransport([FakeResponse(200, text="ok")])
+    scraper = TLSImpersonateScraper(
+        proxy_url="http://proxy:3128",
+        transport=transport,
+        resolver=lambda _host: [PUBLIC],
+        circuit_breaker=RecordingBreaker(),
+    )
+
+    text = await scraper.fetch_page("https://example.com/x")
+
+    assert text == "ok"
+    assert transport.calls[0]["curl_options"] is None
+
+
+@pytest.mark.unit
+async def test_retries_charge_breaker_once_and_use_injected_sleep(fake_redis):
+    transport = FakeTransport([FakeResponse(429)])
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    cb = CircuitBreaker(redis=fake_redis)
+    scraper = TLSImpersonateScraper(
+        transport=transport,
+        resolver=lambda _host: [PUBLIC],
+        circuit_breaker=cb,
+        sleep_fn=fake_sleep,
+    )
+
+    text = await scraper.fetch_page("https://example.com/x", max_retries=3)
 
     assert text is None
-    assert get.call_count == 3
-    # One failure per fetch, and one breaker check (a HALF_OPEN probe slot
-    # would refuse our own second attempt otherwise).
-    breaker.record_failure.assert_awaited_once_with("example.com")
-    breaker.allow_request.assert_awaited_once_with("example.com")
+    assert len(transport.calls) == 3
+    assert len(sleeps) == 2
+    status = await cb.get_status("example.com")
+    assert status.failure_count == 1
+    assert status.state == CircuitState.CLOSED
+    assert FAILURE_THRESHOLD > 1
+
+
+@pytest.mark.unit
+def test_passthrough_wrappers_removed():
+    assert not hasattr(TLSImpersonateScraper, "fetch")
+    assert not hasattr(jd_extractor, "fetch_jd")

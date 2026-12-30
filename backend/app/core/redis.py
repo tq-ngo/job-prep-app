@@ -1,4 +1,7 @@
+import asyncio
 from contextlib import asynccontextmanager
+from typing import Any, Callable
+import weakref
 import redis.asyncio as aioredis
 from app.config import settings
 
@@ -82,6 +85,46 @@ async def worker_cache_redis_ctx():
         await _close_client(client)
 
 
+class PerLoopRedisCache:
+    """
+    Holds an optional injected Redis client or lazily creates one client per
+    running asyncio event loop (weakly keyed so closed loops are garbage-collected).
+    """
+
+    def __init__(
+        self,
+        factory: Callable[[], Any],
+        *,
+        redis: Any = None,
+        allow_outside_loop: bool = False,
+    ) -> None:
+        self._redis = redis
+        self._factory = factory
+        self._allow_outside_loop = allow_outside_loop
+        self._by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any]" = (
+            weakref.WeakKeyDictionary()
+        )
+        self._fallback: Any = None
+
+    def get(self) -> Any:
+        if self._redis is not None:
+            return self._redis
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            if not self._allow_outside_loop:
+                raise
+            if self._fallback is None:
+                self._fallback = self._factory()
+            return self._fallback
+
+        client = self._by_loop.get(loop)
+        if client is None:
+            client = self._factory()
+            self._by_loop[loop] = client
+        return client
+
+
 # ── FastAPI global pools (single event loop, safe) ───────────────────────
 _pool: aioredis.ConnectionPool | None = None
 _cache_pool: aioredis.ConnectionPool | None = None
@@ -100,6 +143,11 @@ async def get_redis_pool() -> aioredis.Redis:
             health_check_interval=_HEALTH_CHECK_INTERVAL,
         )
     return aioredis.Redis(connection_pool=_pool)
+
+
+async def get_state_redis() -> aioredis.Redis:
+    """FastAPI dependency returning a Redis client backed by the state/queue pool."""
+    return await get_redis_pool()
 
 
 async def get_cache_redis() -> aioredis.Redis:
