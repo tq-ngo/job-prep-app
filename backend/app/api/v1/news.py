@@ -9,8 +9,8 @@ from sqlmodel import select
 from app.api.v1.auth import get_current_user, require_csrf
 from app.core.database import get_session
 from app.core.datetime_utils import utc_today_start
-from app.core.http_hygiene import IdempotencyGuard
 from app.core.rate_limit import limiter
+from app.core.redis import get_state_redis
 from app.core.task_ops import dispatch_idempotent, enqueue_owned_tasks, status_url_for
 from app.core.url_guard import UnsafeUrlError, validate_crawl_url
 from app.models.news import NewsArticle
@@ -56,6 +56,7 @@ async def trigger_news_scrape(
     response: Response,
     payload: NewsScrapeRequest,
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    state_redis=Depends(get_state_redis),
     current_user: User = Depends(get_current_user),
     _: None = Depends(require_csrf),
 ):
@@ -69,6 +70,7 @@ async def trigger_news_scrape(
         (tid,) = await enqueue_owned_tasks(
             [lambda: crawl_news_site.delay(safe_url)],
             user_id=current_user.id,
+            redis=state_redis,
         )
         status_url = status_url_for(tid)
         return {
@@ -85,4 +87,5 @@ async def trigger_news_scrape(
         idempotency_key=idempotency_key,
         fingerprint_payload={"url": safe_url},
         dispatch_and_build=_dispatch,
+        redis=state_redis,
     )

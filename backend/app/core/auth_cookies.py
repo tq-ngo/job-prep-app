@@ -10,8 +10,6 @@ are attached automatically by EventSource, which removes both problems.
 from fastapi import Response
 
 from app.config import settings
-# Legacy import retained for expand-contract until Ticket 07 removes conftest monkeypatches.
-from app.core.redis import get_redis_pool  # noqa: F401
 
 ACCESS_COOKIE = "access_token"
 REFRESH_COOKIE = "refresh_token"

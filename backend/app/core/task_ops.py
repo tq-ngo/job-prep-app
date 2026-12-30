@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.core.enrichment_claim import JOB_CLAIMS, NEWS_CLAIMS
 from app.core.http_hygiene import IdempotencyGuard
-from app.core.redis import get_redis_pool
+from app.core import redis as core_redis
 from app.core.url_guard import UnsafeUrlError, validate_crawl_url
 from app.tasks.dlq import get_dlq_entry, remove_dlq_entry
 
@@ -84,7 +84,7 @@ async def record_task_owner(
     ids = list(task_ids)
     if not ids:
         return
-    client = redis if redis is not None else await get_redis_pool()
+    client = redis if redis is not None else await core_redis.get_redis_pool()
     async with client.pipeline(transaction=False) as pipe:
         for task_id in ids:
             pipe.setex(f"{_OWNER_PREFIX}{task_id}", _OWNER_TTL_SECONDS, str(user_id))
@@ -100,7 +100,7 @@ async def owns_all(
     ids = list(task_ids)
     if not ids:
         return False
-    client = redis if redis is not None else await get_redis_pool()
+    client = redis if redis is not None else await core_redis.get_redis_pool()
     owners = await client.mget([f"{_OWNER_PREFIX}{task_id}" for task_id in ids])
     expected = str(user_id)
     return all(
@@ -134,6 +134,7 @@ async def dispatch_idempotent(
     idempotency_key: Optional[str],
     fingerprint_payload: Dict[str, Any],
     dispatch_and_build: Callable[[], Awaitable[tuple[Dict[str, Any], str]]],
+    redis=None,
 ) -> Dict[str, Any]:
     """Run an idempotent HTTP task dispatch, managing replay, rollback, and Location header."""
     guard = IdempotencyGuard(
@@ -141,6 +142,7 @@ async def dispatch_idempotent(
         user_id=user_id,
         idempotency_key=idempotency_key,
         fingerprint_payload=fingerprint_payload,
+        redis=redis,
     )
     replay = await guard.begin()
     if replay is not None:
@@ -171,7 +173,7 @@ async def replay_dlq_entry(
     send_task_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """Validate, re-claim (if AI enrichment), re-enqueue, and remove a DLQ entry."""
-    client = redis if redis is not None else await get_redis_pool()
+    client = redis if redis is not None else await core_redis.get_redis_pool()
     found = await get_dlq_entry(client, entry_id)
     if found is None:
         raise TaskOpsError(404, "Dead-letter entry not found")

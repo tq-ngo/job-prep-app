@@ -174,7 +174,7 @@ async def test_idempotency_guard_uses_injected_redis_without_global_lookup(monke
     async def _boom():
         raise AssertionError("global get_redis_pool should not be called when redis is injected")
 
-    monkeypatch.setattr("app.core.http_hygiene.get_redis_pool", _boom)
+    monkeypatch.setattr("app.core.redis.get_redis_pool", _boom)
 
     injected = fakeredis.aioredis.FakeRedis(decode_responses=True)
     try:
@@ -231,6 +231,69 @@ async def test_render_prometheus_metrics_uses_injected_redis(monkeypatch):
         assert "jobprep_http_requests_total" in body or "jobprep_sse_active_connections" in body
     finally:
         await injected.aclose()
+
+
+async def test_http_routes_use_injected_redis_dependencies_without_global_lookup(
+    client, admin_auth_headers, monkeypatch
+):
+    """HTTP routes must obtain state/cache Redis via FastAPI Depends, never global pools."""
+    from unittest.mock import MagicMock, patch
+
+    async def _boom():
+        raise AssertionError("global Redis pool must not be called during HTTP requests")
+
+    monkeypatch.setattr("app.core.redis.get_redis_pool", _boom)
+    monkeypatch.setattr("app.core.redis.get_cache_redis", _boom)
+
+    # /readyz and /metrics
+    readyz = await client.get("/readyz")
+    assert readyz.status_code == 200
+
+    with patch("app.core.task_ops.get_broker_queue_depths_async", return_value={}):
+        metrics = await client.get("/metrics")
+    assert metrics.status_code == 200
+
+    # /api/v1/tasks/*
+    dlq_list = await client.get("/api/v1/tasks/dlq", cookies=admin_auth_headers["cookies"])
+    assert dlq_list.status_code == 200
+
+    missing_del = await client.delete(
+        "/api/v1/tasks/dlq/nonexistent-id",
+        cookies=admin_auth_headers["cookies"],
+        headers=admin_auth_headers["headers"],
+    )
+    assert missing_del.status_code == 404
+
+    task_status = await client.get(
+        "/api/v1/tasks/unknown-task-id",
+        cookies=admin_auth_headers["cookies"],
+    )
+    assert task_status.status_code == 404
+
+    # /api/v1/jobs/scrape/{source} with Idempotency-Key
+    fake_task = MagicMock(id="task-github-1")
+    with patch("app.api.v1.jobs.scrape_github.delay", return_value=fake_task):
+        scrape_res = await client.post(
+            "/api/v1/jobs/scrape/github",
+            cookies=admin_auth_headers["cookies"],
+            headers={**admin_auth_headers["headers"], "Idempotency-Key": "idem-job-1"},
+        )
+    assert scrape_res.status_code == 202
+
+    # /api/v1/news/scrape with Idempotency-Key
+    fake_news_task = MagicMock(id="task-news-1")
+    with (
+        patch("app.api.v1.news.validate_crawl_url", return_value="https://example.com/news"),
+        patch("app.api.v1.news.crawl_news_site.delay", return_value=fake_news_task),
+    ):
+        news_res = await client.post(
+            "/api/v1/news/scrape",
+            json={"url": "https://example.com/news"},
+            cookies=admin_auth_headers["cookies"],
+            headers={**admin_auth_headers["headers"], "Idempotency-Key": "idem-news-1"},
+        )
+    assert news_res.status_code == 202
+
 
 
 

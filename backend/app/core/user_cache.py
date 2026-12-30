@@ -8,7 +8,7 @@ from pydantic import BaseModel, ValidationError
 from redis.exceptions import RedisError
 
 from app.config import settings
-from app.core.redis import get_cache_redis, get_redis_pool
+from app.core import redis as core_redis
 from app.models.users import User
 
 logger = logging.getLogger(__name__)
@@ -70,15 +70,15 @@ def _parse_profile(raw: str) -> Optional[CachedUserProfile]:
 
 
 async def _resolve_state_redis(redis: Optional[Any]):
-    return redis if redis is not None else await get_redis_pool()
+    return redis if redis is not None else await core_redis.get_redis_pool()
 
 
 async def _resolve_cache_redis(redis: Optional[Any]):
     if redis is not None:
         return redis
     if not settings.REDIS_CACHE_URL.strip() or settings.REDIS_CACHE_URL.strip() == settings.REDIS_URL:
-        return await get_redis_pool()
-    return await get_cache_redis()
+        return await core_redis.get_redis_pool()
+    return await core_redis.get_cache_redis()
 
 
 async def get_cached_user_profile(

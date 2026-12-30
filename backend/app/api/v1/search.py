@@ -3,7 +3,6 @@ import logging
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from redis.exceptions import RedisError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -26,7 +25,7 @@ from app.core.job_catalog import (
     to_job_list_item,
 )
 from app.core.rate_limit import limiter
-from app.core.redis import get_cache_redis, get_redis_pool, get_state_redis  # noqa: F401
+from app.core.redis import get_cache_redis, get_state_redis
 from app.models.job import Job
 from app.models.users import User
 from app.schemas.job import JobListResponse
@@ -47,30 +46,23 @@ def _normalize_query(query_text: str) -> str:
 async def _query_embedding(
     query_text: str,
     *,
-    cache_redis=None,
-    state_redis=None,
+    cache_redis,
+    state_redis,
 ) -> list[float]:
     normalized = _normalize_query(query_text)
     key = (
         f"{_EMBED_CACHE_PREFIX}{settings.EMBEDDING_MODEL}:"
         f"{hashlib.sha256(normalized.encode()).hexdigest()}"
     )
-    if cache_redis is None:
-        try:
-            cache_redis = await get_cache_redis()
-        except RedisError as exc:
-            logger.warning("Embedding cache init failed; continuing without cache: %s", exc)
-            cache_redis = None
 
     async def _load_embedding() -> list[float]:
-        resolved_state = state_redis if state_redis is not None else await get_redis_pool()
-        await acquire_gemini_slots(resolved_state, 1, priority="search")
+        await acquire_gemini_slots(state_redis, 1, priority="search")
         try:
             embedding = await generate_embedding(normalized, task_type="RETRIEVAL_QUERY")
         except GeminiTransientError as exc:
             if exc.is_daily_quota:
                 await set_daily_quota_cooldown(
-                    resolved_state, exc.retry_after or 900, scope="search"
+                    state_redis, exc.retry_after or 900, scope="search"
                 )
             raise
         return list(embedding)

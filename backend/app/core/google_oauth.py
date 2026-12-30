@@ -37,11 +37,7 @@ from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
 
 from app.config import settings
-from app.core.auth_cookies import (
-    OAUTH_BINDING_COOKIE as BINDING_COOKIE,
-    OAUTH_BINDING_COOKIE_PATH as BINDING_COOKIE_PATH,
-)
-from app.core.redis import get_redis_pool
+from app.core import redis as core_redis
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +67,7 @@ def _b64url(raw: bytes) -> str:
 
 
 async def _resolve_redis(redis: Optional[Any]) -> Any:
-    return redis if redis is not None else await get_redis_pool()
+    return redis if redis is not None else await core_redis.get_redis_pool()
 
 
 async def build_authorization_url(
